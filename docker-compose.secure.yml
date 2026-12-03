@@ -20,6 +20,9 @@ services:
       DISABLE_IPV6: 1
       # ── 允许项（面板实际使用的端点）──────────────────────────────────
       CONTAINERS: 1   # 容器生命周期（create/start/stop/restart/remove/inspect/logs/stats/archive）
+      ALLOW_START: 1  # 允许启动实例容器
+      ALLOW_STOP: 1   # 允许停止实例容器
+      ALLOW_RESTARTS: 1 # 允许重启/自愈实例容器
       EXEC: 1         # 必须开启：面板通过 exec 触发应用安装、文件管理、中文输入、设备 ID 重置
       IMAGES: 1       # 实例镜像的拉取与检查
       VOLUMES: 1      # 孤儿卷列举与清理

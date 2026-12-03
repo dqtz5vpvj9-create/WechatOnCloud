@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "云微",
+  "version": "0.2.5",
+  "identifier": "cn.lixinrui.yunwei",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "dragDropEnabled": false,
+        "title": "云微",
+        "url": "https://wechat.tail.lixinrui000.cn/",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 600,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": null,
+      "capabilities": ["yunwei-taskbar"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhBRTlBNkI1Q0Q4QTg1OTIKUldTU2hZck50YWJwaW5UUzJWNWpNUXlHVVc0VmNrZ0xRK1B1RXhUWlUycndQd1lSVnJxMFg3TnkK",
+      "endpoints": ["https://github.com/dqtz5vpvj9-create/WechatOnCloud/releases/download/desktop-stable/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}
+

@@ -6,6 +6,15 @@
 
 set -u
 
+# Openbox starts this script through openbox-autostart. Its wrapper can survive
+# an X server restart and be adopted by PID 1. Only serve its original session.
+session_wrapper=$PPID
+session_wm=$(ps -o ppid= -p "$session_wrapper" | tr -d ' ')
+session_alive() {
+    [ -n "$session_wm" ] && [ "$session_wm" != 1 ] &&
+        [ "$(ps -o ppid= -p "$session_wrapper" | tr -d ' ')" = "$session_wm" ]
+}
+
 # 容器内无 GPU，强制软件渲染
 export LIBGL_ALWAYS_SOFTWARE=1
 
@@ -32,7 +41,7 @@ fi
 # 看守进程：每 2s 把“被最小化（不可见）”的顶层窗口重新激活，相当于禁用最小化。对任意应用通用。
 (
     export DISPLAY="${DISPLAY:-:1}"
-    while sleep 2; do
+    while sleep 2 && session_alive; do
         all=$(xdotool search --name '.+' 2>/dev/null) || continue
         vis=$(xdotool search --onlyvisible --name '.+' 2>/dev/null)
         for w in ${all}; do
@@ -90,7 +99,7 @@ WALLPAPER_DIR="/config/backgrounds"
 (
     export DISPLAY="${DISPLAY:-:1}"
     last=""
-    while sleep 2; do
+    while sleep 2 && session_alive; do
         [ -f "$WALLPAPER_FILE" ] || { last=""; continue; }
         wp=$(cat "$WALLPAPER_FILE" 2>/dev/null) || continue
         [ -n "$wp" ] && [ -f "$WALLPAPER_DIR/$wp" ] || { last=""; continue; }
@@ -172,6 +181,8 @@ fi
 
 # 3) 启动 xsettingsd（让 GTK/Qt 应用实时响应字体/DPI 等 XSETTINGS 变更，无需重启）
 XSETTINGS_CONF="/config/.xsettingsd"
+WOC_XFT_DPI=98304
+[ "$(cat /config/.woc-display-quality 2>/dev/null)" = hd ] && WOC_XFT_DPI=196608
 if command -v xsettingsd >/dev/null 2>&1; then
     XSETTINGS_FONT="WenQuanYi Micro Hei"
     # 若用户保存了字体偏好，优先使用
@@ -188,7 +199,7 @@ Xft/Antialias 1
 Xft/Hinting 1
 Xft/HintStyle "hintslight"
 Xft/RGBA "rgb"
-Xft/DPI 98304
+Xft/DPI ${WOC_XFT_DPI}
 Gtk/FontName "${XSETTINGS_FONT} 10"
 EOF
     xsettingsd --config="${XSETTINGS_CONF}" 2>/dev/null &
@@ -215,7 +226,7 @@ if [ -d /config/.xwechat/crashinfo ]; then
 fi
 
 # 3) 常驻拉起应用
-while true; do
+while session_alive; do
     if [ -n "${APP_BIN:-}" ] && [ ! -x "${APP_BIN}" ]; then
         # 更新过程中本体被临时挪走，等就位再继续
         sleep 2
@@ -225,6 +236,7 @@ while true; do
     # APP_LAUNCH 可带参数，按 word-split 执行（各应用参数均不含空格，见 app-defs.sh）
     cleanup_chromium_metrics
     ${APP_LAUNCH}
+    session_alive || break
     cleanup_chromium_metrics
     echo "[autostart] ${APP_NAME} 已退出，2 秒后重启"
     sleep 2

@@ -4,9 +4,10 @@ import fstatic from '@fastify/static';
 import httpProxy from 'http-proxy';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
-import type { ClientRequest, IncomingMessage } from 'node:http';
+import type { ClientRequest, IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import {
   initStore,
@@ -33,8 +34,11 @@ import {
   setInstanceUsers,
   setInstanceCreateError,
   publicInstance,
+  instanceAppType,
   getDesktopDark,
   setDesktopDark,
+  getDesktopQuality,
+  setDesktopQuality,
   APP_TYPES,
   type AppType,
   type User,
@@ -50,6 +54,7 @@ import {
   dockerProxySubnets,
   inspectSelf,
   ensureRunning,
+  restartInstance,
   runInstance,
   stopInstance,
   upgradeInstance,
@@ -72,16 +77,23 @@ import {
   uploadToInstance,
   listInstanceFiles,
   downloadFromInstance,
+  downloadDesktopPath,
+  downloadReceivedFile,
   deleteInstanceFile,
+  pasteFileInInstance,
   instanceLogs,
   buildDiagnostics,
   typeInInstance,
   keyInInstance,
   pasteImageInInstance,
+  readClipboardImage,
+  watchClipboardChanges,
+  watchFileDrag,
+  releaseFileDrag,
+  captureSharedDesktop,
   PASTE_IMAGE_PNG_MAX,
   instanceAcceptsLargePng,
   PASTE_IMAGE_PNG_TOO_BIG,
-  readClipboardImage,
   pasteTextInInstance,
   listOrphanVolumes,
   removeVolume,
@@ -114,7 +126,15 @@ import {
   applyFont,
   getAppliedFont,
   getFontFamily,
+  validateMigrationAvailability,
+  configureInstanceMigration,
+  instanceMigrationStatus,
+  checkInstanceMigration,
+  setWeFlowConsumer,
+  applyDisplayQuality,
 } from './docker.js';
+import { parseMigrationConfig, migrationErrorMessage, type MigrationConfig } from './migration.js';
+import { KasmSharedDesktop } from './kasmSharedDesktop.js';
 import { createSession, getSession, destroySession, destroyUserSessions, SESSION_TTL_MS } from './sessions.js';
 import {
   parseHost,
@@ -122,10 +142,21 @@ import {
   isRequestHostAllowed,
   isLoopbackHost,
 } from './host-guard.js';
-import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
+import { CURRENT_VERSION, UPDATE_TRACK_ONLY, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
+import {
+  addLiveSubscriber,
+  pushPublicKey,
+  removePushSubscription,
+  savePushSubscription,
+  sendTestPush,
+  startNotificationWatcher,
+  userHasPush,
+  markNotificationsRead,
+  unreadSnapshotFor,
+} from './notifications.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -207,6 +238,7 @@ function requireAuth(req: FastifyRequest, reply: FastifyReply): User | null {
     s.slid = false;
     reply.setCookie(COOKIE, token!, {
       httpOnly: true,
+      secure: isHttpsRequest(req),
       sameSite: 'lax',
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
@@ -278,6 +310,21 @@ async function trustedProxies(): Promise<BlockList> {
   trustedCache = { list, at: Date.now() };
   return list;
 }
+function isHttpsRequest(req: FastifyRequest): boolean {
+  if (req.protocol === 'https') return true;
+  const xfp = req.headers['x-forwarded-proto'];
+  const first = (Array.isArray(xfp) ? xfp[0] : xfp || '').split(',')[0].trim().toLowerCase();
+  return first === 'https';
+}
+async function resolveClientIp(socket: any, headers: Record<string, any>): Promise<string> {
+  const peer = (socket?.remoteAddress || '?').replace(/^::ffff:/, '');
+  const type = isIP(peer) === 6 ? 'ipv6' : 'ipv4';
+  const fromProxy = isLoopbackHost(peer) || (isIP(peer) > 0 && (await trustedProxies()).check(peer, type));
+  const xff = headers?.['x-forwarded-for'];
+  const hops = (Array.isArray(xff) ? xff.join(',') : xff || '').split(',').map((s: string) => s.trim()).filter(Boolean);
+  const nearest = hops[hops.length - 1];
+  return fromProxy && nearest ? nearest : peer;
+}
 async function loginSource(req: FastifyRequest): Promise<{ key: string; peer: string; viaProxy: boolean }> {
   const peer = (req.raw.socket?.remoteAddress || '?').replace(/^::ffff:/, '');
   const type = isIP(peer) === 6 ? 'ipv6' : 'ipv4';
@@ -328,6 +375,7 @@ app.post('/api/auth/login', async (req, reply) => {
   const token = createSession(u.id);
   reply.setCookie(COOKIE, token, {
     httpOnly: true,
+    secure: isHttpsRequest(req),
     sameSite: 'lax',
     path: '/',
     maxAge: Math.floor(SESSION_TTL_MS / 1000), // 与服务端会话时长一致（WOC_SESSION_DAYS，默认 30 天）
@@ -347,6 +395,84 @@ app.get('/api/auth/me', async (req, reply) => {
   return { user: publicUser(u) };
 });
 
+// ---------- Web Push 通知（消息源由实例内 WeFlow 提供） ----------
+app.get('/api/notifications/config', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  return { supported: true, publicKey: pushPublicKey(), subscribed: userHasPush(u.id) };
+});
+
+app.get('/api/notifications/stream', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  reply.raw.write('retry: 3000\n\n');
+  const remove = addLiveSubscriber(u.id, (payload) => {
+    reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+  });
+  // Keep the connection alive and reconcile native clients even if the unread
+  // state did not change after a delayed or interrupted native command.
+  const keepAlive = setInterval(() => {
+    reply.raw.write(`data: ${JSON.stringify(unreadSnapshotFor(u.id))}\n\n`);
+  }, 20_000);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(keepAlive);
+    remove();
+  };
+  reply.raw.once('close', close);
+  reply.raw.once('error', close);
+});
+
+app.post('/api/notifications/read', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  const all = (req.body as any)?.all === true;
+  const tag = String((req.body as any)?.tag || '');
+  if (!all && (!tag.startsWith('wechat-') || tag.length > 512)) {
+    return reply.code(400).send({ error: '通知标识无效' });
+  }
+  const readSequence = markNotificationsRead(u, all ? undefined : tag);
+  return { ok: true, readSequence };
+});
+
+app.post('/api/notifications/subscribe', { bodyLimit: 16 * 1024 }, async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  try {
+    savePushSubscription(u.id, (req.body as any)?.subscription);
+    return { ok: true };
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '订阅通知失败' });
+  }
+});
+
+app.post('/api/notifications/unsubscribe', { bodyLimit: 8 * 1024 }, async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  removePushSubscription(u.id, String((req.body as any)?.endpoint || ''));
+  return { ok: true };
+});
+
+app.post('/api/notifications/test', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  try {
+    await sendTestPush(u);
+    return { ok: true };
+  } catch (e: any) {
+    return reply.code(502).send({ error: e?.message || '测试通知发送失败' });
+  }
+});
+
 // ---------- 版本与更新检测 ----------
 // 当前构建版本 + 缓存的「最新版」检测结果（后台每 6h 查一次 Docker Hub/GHCR）。任何登录用户可读。
 app.get('/api/version', async (req, reply) => {
@@ -364,6 +490,7 @@ app.post('/api/admin/version/check', async (req, reply) => {
 // 返回后面板会在十几秒内被 helper 重启，前端提示用户稍候刷新。
 app.post('/api/admin/version/self-update', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
+  if (UPDATE_TRACK_ONLY) return reply.code(409).send({ error: '当前面板使用定制构建，不能直接替换为上游镜像' });
   try {
     const self = await inspectSelf().catch(() => null);
     const { target } = await triggerSelfUpdate(self?.Id);
@@ -389,6 +516,43 @@ app.post('/api/admin/desktop-theme', async (req, reply) => {
   setDesktopDark(dark);
   appendPanelLog('INFO', `实例深色设为 ${dark ? '深色' : '浅色'}（浏览器实例重启后生效）`);
   return { ok: true, dark };
+});
+
+let qualityJob: { phase: 'ready' | 'applying' | 'error'; error?: string } = { phase: 'ready' };
+app.get('/api/desktop-quality', async (req, reply) => {
+  if (!requireAuth(req, reply)) return;
+  return { quality: getDesktopQuality(), ...qualityJob };
+});
+app.post('/api/admin/desktop-quality', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const quality = (req.body as any)?.quality;
+  if (quality !== 'standard' && quality !== 'hd') return reply.code(400).send({ error: '画质只能是标准或高清' });
+  if (qualityJob.phase === 'applying') return reply.code(409).send({ error: '画质正在切换，请稍候' });
+  const previous = getDesktopQuality();
+  if (quality === previous) return { ok: true, quality, ...qualityJob };
+  qualityJob = { phase: 'applying' };
+  const instances = listInstances();
+  const apply = async (restart: boolean) => {
+    const results = await Promise.allSettled(instances.map(inst => applyDisplayQuality(inst, quality, restart)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
+  };
+  void (async () => {
+    try {
+      // Validate/apply the settings everywhere before restarting any application.
+      await apply(false);
+      await apply(true);
+      setDesktopQuality(quality);
+      qualityJob = { phase: 'ready' };
+      appendPanelLog('INFO', `全局画质已切换为 ${quality === 'hd' ? '高清' : '标准'}`);
+    } catch (error: any) {
+      const rollback = await Promise.allSettled(instances.map(inst => applyDisplayQuality(inst, previous, true)));
+      const detail = String(error?.message || error).trim().split('\n').at(-1)?.replace(/^\w*Error:\s*/, '');
+      qualityJob = { phase: 'error', error: `画质切换失败：${detail}` +
+        (rollback.some(result => result.status === 'rejected') ? '；部分实例回退失败，请检查实例状态' : '；已恢复原设置') };
+    }
+  })();
+  return { ok: true, quality: previous, ...qualityJob };
 });
 
 // ---------- 自助改密 ----------
@@ -530,7 +694,8 @@ function startProvision(inst: Instance, what: '创建' | '重试创建'): void {
   appendInstanceLog(inst.id, `开始${what}容器（本地没有实例镜像时会先拉取，首次可能要几分钟）`);
   void (async () => {
     try {
-      await runInstance(inst);
+      // Retry is a recovery action: retain the image saved before a failed migration start.
+      await runInstance(inst, { keepImage: true });
       setInstanceCreateError(inst.id, null);
       appendPanelLog('INFO', `${what}实例「${inst.name}」(id=${inst.id}) 成功`);
     } catch (e: any) {
@@ -575,7 +740,7 @@ app.post('/api/instances/:id/heal', async (req, reply) => {
   lastHealAt.set(id, now);
   appendPanelLog('WARN', `实例「${inst.name}」(id=${id}) 由 ${u.username} 触发卡死自愈（VNC 连不上 → 重启容器，数据保留）`);
   try {
-    await runInstance(inst, { keepImage: true }); // 自愈=重启，幂等：沿用当前镜像，绝不隐式换版
+    await restartInstance(inst);
     return { ok: true, restarted: true };
   } catch (e: any) {
     appendPanelLog('ERROR', `实例「${inst.name}」(id=${id}) 卡死自愈重启失败：${e?.message || e}`);
@@ -600,12 +765,22 @@ app.post('/api/instances/:id/clientlog', async (req, reply) => {
 app.post('/api/admin/instances', async (req, reply) => {
   const admin = requireAdmin(req, reply);
   if (!admin) return;
-  const { name, reuseVolume, appType } = (req.body as any) ?? {};
+  const { name, reuseVolume, appType, migration } = (req.body as any) ?? {};
   const allowedUserIds = Array.isArray((req.body as any)?.allowedUserIds) ? (req.body as any).allowedUserIds : [];
   // 名称可留空（自动命名为「微信 1」这类，见 store.ts）；新建弹窗的占位文字一直写着「留空自动命名」，此前却必填
   const instName = typeof name === 'string' ? name.trim() : '';
   if (instName.length > 30) return reply.code(400).send({ error: '实例名称最多 30 个字符' });
   const type: AppType = APP_TYPES.includes(appType) ? appType : 'wechat';
+  let migrationConfig: MigrationConfig | undefined;
+  if (migration !== undefined) {
+    if (type !== 'wechat') return reply.code(400).send({ error: '聊天记录迁移仅支持微信实例' });
+    try {
+      migrationConfig = parseMigrationConfig(migration);
+      await validateMigrationAvailability(migrationConfig);
+    } catch (e: any) {
+      return reply.code(e?.statusCode || 400).send({ error: migrationErrorMessage(e) });
+    }
+  }
   // 复用卷：必须以 woc-data- 开头，且不能被现存实例占用。后端先校验，避免坏名穿透到 docker run。
   let reuseVolumeName: string | undefined;
   if (reuseVolume) {
@@ -617,7 +792,13 @@ app.post('/api/admin/instances', async (req, reply) => {
     }
     reuseVolumeName = reuseVolume;
   }
-  const inst = createInstance(instName, admin.id, allowedUserIds, reuseVolumeName, type);
+  let inst: Instance;
+  try {
+    // store 再检查声明的端口保留，封住并发创建/保存之间的竞态。
+    inst = createInstance(instName, admin.id, allowedUserIds, reuseVolumeName, type, migrationConfig);
+  } catch (e: any) {
+    return reply.code(e?.statusCode || 400).send({ error: migrationErrorMessage(e) });
+  }
   appendPanelLog(
     'INFO',
     `创建实例「${inst.name}」(${type}, id=${inst.id}) by ${admin.username}${reuseVolumeName ? ` · 复用卷 ${reuseVolumeName}` : ''} → 开始创建容器（镜像缺失会自动拉取，首次较慢）`,
@@ -739,6 +920,55 @@ app.put('/api/admin/instances/:id/mem-limits', async (req, reply) => {
   }
 });
 
+// 手机聊天记录迁移：仅管理员配置固定 8015/tcp，VNC 端口仍仅供反代。
+function migrationInstance(req: FastifyRequest, reply: FastifyReply): Instance | null {
+  if (!requireAdmin(req, reply)) return null;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) { reply.code(404).send({ error: '实例不存在' }); return null; }
+  if (instanceAppType(inst) !== 'wechat') {
+    reply.code(400).send({ error: '聊天记录迁移仅支持微信实例' });
+    return null;
+  }
+  return inst;
+}
+
+app.get('/api/admin/instances/:id/migration', async (req, reply) => {
+  const inst = migrationInstance(req, reply);
+  if (!inst) return;
+  try {
+    return await instanceMigrationStatus(inst);
+  } catch (e: any) {
+    return reply.code(e?.statusCode || 503).send({ error: migrationErrorMessage(e) });
+  }
+});
+
+app.put('/api/admin/instances/:id/migration', { bodyLimit: 2048 }, async (req, reply) => {
+  const inst = migrationInstance(req, reply);
+  if (!inst) return;
+  if (upgradingIds.has(inst.id) || upgradeAllState.running) {
+    return reply.code(409).send({ error: '实例升级正在进行，请完成后再修改迁移端口' });
+  }
+  try {
+    const result = await configureInstanceMigration(inst, req.body);
+    return reply.code(result.applying ? 202 : 200).send(result);
+  } catch (e: any) {
+    return reply.code(e?.statusCode || 503).send({ error: migrationErrorMessage(e) });
+  }
+});
+
+app.post('/api/admin/instances/:id/migration/check', { bodyLimit: 2048 }, async (req, reply) => {
+  const inst = migrationInstance(req, reply);
+  if (!inst) return;
+  if (req.body !== undefined && req.body !== null) {
+    return reply.code(400).send({ error: '检测接口不接受请求正文或自定义目标' });
+  }
+  try {
+    return await checkInstanceMigration(inst);
+  } catch (e: any) {
+    return reply.code(e?.statusCode || 503).send({ error: migrationErrorMessage(e) });
+  }
+});
+
 // 重置实例的设备 machine-id（仅管理员）：滚一个全新的唯一设备身份并重启实例。
 // 用于某微信账号被腾讯按"设备风险"标记、登录即被踢时，像"换台新设备"一样恢复。会触发重新扫码登录。
 app.post('/api/admin/instances/:id/regen-machine-id', async (req, reply) => {
@@ -768,9 +998,11 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
   await removeInstanceContainer(inst, purge);
   removeInstanceRecord(id);
-  controlHolders.delete(id);
-  currentViewers.delete(id);
-  supersededViewers.delete(id);
+  for (const key of [id, `${id}:weflow`, `${id}:files`]) {
+    controlHolders.delete(key);
+    currentViewers.delete(key);
+    nativeDesktops.delete(key);
+  }
   return { ok: true };
 });
 
@@ -840,7 +1072,7 @@ app.post('/api/admin/instances/:id/restart', async (req, reply) => {
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   try {
     appendPanelLog('INFO', `重启实例「${inst.name}」(id=${inst.id})`);
-    await runInstance(inst, { keepImage: true }); // 重启必须幂等：沿用当前镜像，换镜像只走显式「升级」
+    await restartInstance(inst);
     return { ok: true };
   } catch (e: any) {
     appendPanelLog('ERROR', `重启实例「${inst.name}」(id=${inst.id}) 失败：${e?.message || e}`);
@@ -857,6 +1089,7 @@ app.post('/api/admin/instances/:id/upgrade', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
   const inst = findInstance((req.params as any).id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (inst.migrationState?.applying) return reply.code(409).send({ error: '该实例正在应用迁移端口配置' });
   if (upgradeAllState.running) return reply.code(409).send({ error: '「一键升级全部实例」进行中，请等它完成' });
   if (upgradingIds.has(inst.id)) return reply.code(409).send({ error: '该实例已在升级中' });
   upgradingIds.add(inst.id);
@@ -908,6 +1141,9 @@ app.get('/api/admin/instances/upgrade-status', async (req, reply) => {
 let upgradeAllState = { running: false, total: 0, done: 0, failed: 0, phase: '' };
 app.post('/api/admin/instances/upgrade-all', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
+  if (listInstances().some((inst) => inst.migrationState?.applying)) {
+    return reply.code(409).send({ error: '有实例正在应用迁移端口配置，请完成后再升级' });
+  }
   if (upgradeAllState.running) return reply.code(409).send({ error: '一键升级正在进行中，请等待完成' });
   if (upgradingIds.size) return reply.code(409).send({ error: '有实例正在单独升级，请等它完成' });
   upgradeAllState = { running: true, total: 0, done: 0, failed: 0, phase: '拉取最新实例镜像…' };
@@ -982,10 +1218,20 @@ app.post('/api/instances/:id/upload', async (req, reply) => {
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
   const name = String((req.query as any)?.name || '').trim();
+  const send = (req.query as any)?.send === '1';
+  if (send) {
+    const busy = claimControl(u, id, req);
+    if (busy) return reply.code(409).send(busy);
+  }
+  let uploaded = false;
+  const stage = send && displayKey(id, req) === `${id}:files` ? randomBytes(16).toString('hex') : undefined;
   try {
-    await receiveFile(req, UPLOAD_LIMIT_TRANSFER, (size, body) => uploadToInstance(inst, name, size, body));
+    await receiveFile(req, UPLOAD_LIMIT_TRANSFER, (size, body) => uploadToInstance(inst, name, size, body, stage));
+    uploaded = true;
+    if (send) await pasteFileInInstance(screenInstance(inst, req), name, useWeFlow(req, id), stage);
     return { ok: true };
   } catch (e: any) {
+    if (uploaded) return reply.code(500).send({ error: stage ? `文件已上传到桌面下的 .woc-file-in/${stage}，放入当前目录失败` : `文件已上传，但放入当前聊天失败：${e?.message || '请重试'}`, uploaded: true });
     return sendUploadError(reply, e, '上传失败');
   }
 });
@@ -996,10 +1242,12 @@ app.get('/api/instances/:id/files', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
   try {
-    return { files: await listInstanceFiles(findInstance(id)!) };
+    return { files: await listInstanceFiles(inst, String((req.query as any)?.path || '')) };
   } catch {
-    return { files: [] };
+    return reply.code(503).send({ error: '读取文件列表失败，请稍后重试' });
   }
 });
 
@@ -1025,20 +1273,57 @@ app.get('/api/instances/:id/download', async (req, reply) => {
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
   const name = String((req.query as any)?.name || '').trim();
+  const receivedPath = String((req.query as any)?.received || '').trim();
+  const desktopPath = String((req.query as any)?.desktop || '');
+  const archive = (req.query as any)?.archive === '1';
   try {
-    const { size, stream } = await downloadFromInstance(findInstance(id)!, name);
-    reply.header('content-type', 'application/octet-stream');
-    reply.header('content-length', String(size));
-    reply.header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    const { size, stream } = receivedPath
+      ? await downloadReceivedFile(findInstance(id)!, receivedPath)
+      : desktopPath ? await downloadDesktopPath(findInstance(id)!, desktopPath, archive)
+      : await downloadFromInstance(findInstance(id)!, name);
+    const downloadName = receivedPath ? receivedPath.split('/').pop()! : desktopPath ? desktopPath.split('/').pop()! + (archive ? '.zip' : '') : name;
+    reply.header('content-type', archive && desktopPath ? 'application/zip' : 'application/octet-stream');
+    if (size !== undefined) reply.header('content-length', String(size));
+    reply.header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
     return reply.send(stream);
   } catch (e: any) {
     return reply.code(400).send({ error: e?.message || '下载失败' });
   }
 });
 
+const fileDragTickets = new Map<string, { id: string; path: string; archive: boolean; expires: number }>();
+app.get('/api/instances/:id/drag-download', async (req, reply) => {
+  const id = (req.params as any).id;
+  const ticket = String(req.headers['x-woc-file-ticket'] || '');
+  const grant = fileDragTickets.get(ticket);
+  if (!grant || grant.id !== id || grant.expires < Date.now()) return reply.code(403).send({ error: '文件拖拽授权已过期' });
+  fileDragTickets.delete(ticket);
+  const { path, archive } = grant;
+  if (!path.startsWith('/config/')) return reply.code(400).send({ error: '文件路径不合法' });
+  try {
+    const { size, stream } = await downloadDesktopPath(findInstance(id)!, path.slice('/config/'.length), archive, '/config');
+    const name = path.split('/').pop()! + (archive ? '.zip' : '');
+    reply.header('content-type', archive ? 'application/zip' : 'application/octet-stream');
+    reply.header('cache-control', 'no-store');
+    if (size !== undefined) reply.header('content-length', String(size));
+    reply.header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    return reply.send(stream);
+  } catch (e: any) { return reply.code(400).send({ error: e?.message || '下载失败' }); }
+});
+
 // ---------- 多端协作：操作控制权（心跳软锁，避免多人同时操作打架） ----------
 // 同一实例被多个浏览器连的是同一会话，键鼠会互相打架。这里用"心跳持锁"：
 // 当前操作者每隔几秒 beat 续约；TTL 内他人只读（前端盖只读遮罩）。空闲超 TTL 自动释放。
+const FILE_SCREEN_INSTANCE = process.env.WOC_FILE_SCREEN_INSTANCE || 'ad22dcbaa6';
+const displayKey = (id: string, req: FastifyRequest) => {
+  const screen = req.headers['x-woc-screen'];
+  if (id === 'ad22dcbaa6' && screen === 'weflow') return `${id}:weflow`;
+  if (id === FILE_SCREEN_INSTANCE && screen === 'files') return `${id}:files`;
+  return id;
+};
+const useWeFlow = (req: FastifyRequest, id: string) => displayKey(id, req) === `${id}:weflow`;
+const screenInstance = (inst: Instance, req: FastifyRequest): Instance => displayKey(inst.id, req) === `${inst.id}:files`
+  ? { ...inst, id: `${inst.id}:files`, containerName: `woc-files-${inst.id}` } : inst;
 const CONTROL_TTL = 10_000; // ms：超过则视为已空闲，可被接管
 const controlHolders = new Map<string, { userId: string; username: string; at: number }>();
 
@@ -1048,12 +1333,12 @@ app.post('/api/instances/:id/control/beat', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  const sup = supersededBy(id, viewerOf(req));
+  const sup = supersededBy(displayKey(id, req), viewerOf(req), u.id);
   if (sup) return reply.code(409).send(supersededBusy(sup));
   const now = Date.now();
-  const h = controlHolders.get(id);
+  const h = controlHolders.get(displayKey(id, req));
   if (!h || now - h.at > CONTROL_TTL || h.userId === u.id) {
-    controlHolders.set(id, { userId: u.id, username: u.username, at: now });
+    controlHolders.set(displayKey(id, req), { userId: u.id, username: u.username, at: now });
     return { mine: true, holder: u.username };
   }
   return { mine: false, holder: h.username };
@@ -1066,8 +1351,14 @@ app.get('/api/instances/:id/control', async (req, reply) => {
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
   // 顺带告诉前端：这个页面是否已被别处打开的页面接管（见下方「单连接」）
-  const superseded = supersededBy(id, viewerOf(req));
-  const h = controlHolders.get(id);
+  const key = displayKey(id, req);
+  const superseded = supersededBy(key, viewerOf(req), u.id);
+  const inst = findInstance(id);
+  if (inst && await nativeDesktop(key, inst)) {
+    const viewer = currentViewers.get(key);
+    return { free: !viewer, mine: !!viewer && !superseded, holder: viewer?.username ?? null, superseded, sharedVnc: true };
+  }
+  const h = controlHolders.get(key);
   if (!h || Date.now() - h.at > CONTROL_TTL) return { free: true, mine: false, holder: null, superseded };
   return { free: false, mine: h.userId === u.id, holder: h.username, superseded };
 });
@@ -1078,36 +1369,196 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  const sup = supersededBy(id, viewerOf(req));
-  if (sup) return reply.code(409).send(supersededBusy(sup));
-  controlHolders.set(id, { userId: u.id, username: u.username, at: Date.now() });
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const viewer = viewerOf(req);
+  if (!viewer) return reply.code(400).send({ error: '缺少设备标识，请刷新页面' });
+  const key = displayKey(id, req);
+  const desktop = await nativeDesktop(key, inst);
+  if (desktop) {
+    try {
+      return await desktop.kasm.run(async () => {
+        const next = desktop.viewers.get(viewerKey(u.id, viewer));
+        if (!next || [...next.sockets].every(socket => socket.destroyed)) {
+          return reply.code(409).send({ error: '桌面还在连接，请稍后再试' });
+        }
+        const previous = currentViewers.get(key);
+        const writer = previous && desktop.viewers.get(viewerKey(previous.userId, previous.id));
+        try {
+          await desktop.kasm.take(writer?.user, next.user);
+        } catch (error) {
+          // A timed-out permission change can have reached Kasm. Close the
+          // affected transports and reprovision before accepting more input.
+          currentViewers.delete(key);
+          controlHolders.delete(key);
+          for (const viewer of desktop.viewers.values()) {
+            for (const socket of viewer.sockets) socket.destroy();
+          }
+          throw error;
+        }
+        next.since = Date.now();
+        currentViewers.set(key, next);
+        controlHolders.set(key, { userId: u.id, username: u.username, at: next.since });
+        notifyNativeControl(key);
+        return { mine: true, holder: u.username };
+      });
+    } catch (error) {
+      appendInstanceLog(id, `[vnc] 切换控制权失败：${(error as Error).message}`);
+      return reply.code(503).send({ error: '桌面暂时无法切换控制权，请重试' });
+    }
+  }
+  const previous = currentViewers.get(key);
+  if (!previous || previous.id !== viewer || previous.userId !== u.id) {
+    const next: Viewer = {
+      id: viewer, userId: u.id, username: u.username,
+      device: deviceLabel(req.headers['user-agent']), since: Date.now(), sockets: new Set(),
+    };
+    currentViewers.set(key, next);
+    scheduleViewerRelease(key, next);
+    for (const socket of previous?.sockets ?? []) socket.destroy();
+  }
+  controlHolders.set(key, { userId: u.id, username: u.username, at: Date.now() });
   return { mine: true, holder: u.username };
 });
 
-// ---------- 单连接：同一实例同一时间只在一处显示（新打开的接管） ----------
-// KasmVNC 的编码缓存（EncCache）只在 ≥2 条连接同时在线时启用，而它会泄漏内存（kasmtech/KasmVNC#371：两条连接、
-// 画面滚动 1 分钟 88→260 MiB；修复截至 1.5.2 还没进正式版）；历史上「新旧两条 ws 并存把 Xvnc 卡死」也出在多连接。
-// 故每个实例同一时间只保留一条桌面连接：实例镜像里 Xvnc 带 -NeverShared（新连接一到就断开旧的），面板这里再按
-// 「查看者」（每次整页加载生成的 VIEWER_ID，随 ws 地址和输入请求带上）把被接管的页面挡在外面——否则它的 noVNC
-// 2 秒后自动重连，又把新页面踢掉，两边无限互踢。被接管的页面经控制权轮询得知后盖上「在这里继续使用」，点了才整页
-// 重载、换个新查看者抢回来，绝不自动抢。面板这层对旧实例镜像（Xvnc 还是 -AlwaysShared）同样生效：接管时直接断开旧连接。
-type Viewer = { id: string; userId: string; username: string; sockets: Set<Socket> };
+// Unpatched Xvnc builds still use one connection plus a read-only capture.
+type Viewer = { id: string; userId: string; username: string; device: string; since: number; sockets: Set<Socket>; release?: NodeJS.Timeout };
 type Superseded = { by: string; at: number };
-const currentViewers = new Map<string, Viewer>(); // 实例 id → 当前显示桌面的页面
-const supersededViewers = new Map<string, Map<string, Superseded>>(); // 实例 id → 被接管的页面 → 被谁、何时接管
+const currentViewers = new Map<string, Viewer>();
 const VIEWER_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
-const SUPERSEDED_KEEP = 32; // 每个实例最多记这么多被接管的页面；忘掉最旧的也只是让它能再连一次、把人踢一次
+const VIEWER_RECONNECT_GRACE = 12_000;
+function configuredNativeDisplays() {
+  if (process.env.WOC_NATIVE_SHARED_DISPLAYS !== undefined) return process.env.WOC_NATIVE_SHARED_DISPLAYS;
+  const data = dirname(process.env.PANEL_DATA || '/data/panel/accounts.json');
+  try {
+    return readFileSync(join(data, 'native-shared-displays'), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return '';
+  }
+}
+const nativeDisplays = new Set(configuredNativeDisplays().split(',').map(key => key.trim()).filter(Boolean));
+type NativeViewer = Viewer & { user: string; authorization: string };
+type NativeDesktop = { kasm: KasmSharedDesktop; viewers: Map<string, NativeViewer> };
+const nativeDesktops = new Map<string, NativeDesktop>();
+const nativeChecks = new Map<string, Promise<NativeDesktop | undefined>>();
+const nativeControlListeners = new Map<string, Set<ServerResponse>>();
+const viewerKey = (user: string, viewer: string) => `${user}:${viewer}`;
+
+function notifyNativeControl(key: string) {
+  for (const listener of nativeControlListeners.get(key) ?? []) {
+    if (!listener.writableLength) listener.write('data: {}\n\n');
+  }
+}
+
+app.get('/api/instances/:id/control/events', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  const { id } = req.params as { id: string };
+  if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const { screen } = req.query as { screen?: string };
+  const key = screen === 'files' && id === FILE_SCREEN_INSTANCE ? `${id}:files`
+    : screen === 'weflow' && id === 'ad22dcbaa6' ? `${id}:weflow` : id;
+  if (!nativeDisplays.has(key)) return reply.code(404).send({ error: '当前桌面使用普通连接模式' });
+  const listeners = nativeControlListeners.get(key) ?? new Set<ServerResponse>();
+  if (listeners.size >= 16) return reply.code(429).send({ error: '观看设备过多' });
+  nativeControlListeners.set(key, listeners);
+  const stream = reply.raw;
+  listeners.add(stream);
+  reply.hijack();
+  stream.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  stream.write('data: {}\n\n');
+  const heartbeat = setInterval(() => {
+    if (!stream.writableLength) stream.write(': heartbeat\n\n');
+  }, 15_000).unref();
+  stream.once('close', () => {
+    clearInterval(heartbeat);
+    listeners.delete(stream);
+    if (!listeners.size) nativeControlListeners.delete(key);
+  });
+});
+
+function nativeDesktop(key: string, inst: Instance): NativeDesktop | Promise<NativeDesktop | undefined> | undefined {
+  if (!nativeDisplays.has(key)) return;
+  const existing = nativeDesktops.get(key);
+  if (existing) return existing;
+  const pending = nativeChecks.get(key);
+  if (pending) return pending;
+  const port = key.endsWith(':files') ? '6903' : key.endsWith(':weflow') ? '6902' : '6901';
+  const desktop = {
+    kasm: new KasmSharedDesktop(instanceTarget(inst).replace(/:3000$/, `:${port}`), inst.kasmPassword),
+    viewers: new Map<string, NativeViewer>(),
+  };
+  const check = desktop.kasm.initialize().then(() => {
+    nativeDesktops.set(key, desktop);
+    nativeChecks.delete(key);
+    return desktop;
+  }, () => {
+    // A stock container can still be opened after a rollback or an upgrade.
+    setTimeout(() => nativeChecks.delete(key), 3000).unref();
+    return undefined;
+  });
+  nativeChecks.set(key, check);
+  return check;
+}
+
+async function attachNativeViewer(key: string, desktop: NativeDesktop, viewer: string, u: User, device: string, socket: Socket) {
+  return desktop.kasm.run(async () => {
+    if (socket.destroyed) throw new Error('Viewer closed before provisioning');
+    const id = viewerKey(u.id, viewer);
+    let current = desktop.viewers.get(id);
+    const owner = currentViewers.get(key);
+    const isWriter = !owner || (owner.id === viewer && owner.userId === u.id);
+    if (!current) {
+      if (desktop.viewers.size >= 8) throw new Error('Too many viewers');
+      const credentials = await desktop.kasm.connect(isWriter);
+      current = { id: viewer, userId: u.id, username: u.username, device, since: Date.now(), sockets: new Set(), ...credentials };
+      desktop.viewers.set(id, current);
+    } else if (!owner) {
+      await desktop.kasm.take(undefined, current.user);
+    }
+    const connected = current;
+    if (isWriter) {
+      clearTimeout(owner?.release);
+      currentViewers.set(key, connected);
+      controlHolders.set(key, { userId: u.id, username: u.username, at: Date.now() });
+      if (owner !== connected) notifyNativeControl(key);
+    }
+    for (const previous of connected.sockets) previous.destroy();
+    connected.sockets.add(socket);
+    const close = () => {
+      connected.sockets.delete(socket);
+      void desktop.kasm.run(async () => {
+        if (connected.sockets.size || desktop.viewers.get(id) !== connected) return;
+        desktop.viewers.delete(id);
+        if (currentViewers.get(key) === connected) scheduleViewerRelease(key, connected);
+        await desktop.kasm.remove(connected.user);
+      }).catch(error => {
+        if (!desktop.viewers.size && nativeDesktops.get(key) === desktop) nativeDesktops.delete(key);
+        appendInstanceLog(key.split(':')[0], `[vnc] 清理观看凭据失败：${(error as Error).message}`);
+      });
+    };
+    if (socket.destroyed) {
+      close();
+      throw new Error('Viewer closed during provisioning');
+    }
+    socket.once('close', close);
+    return connected.authorization;
+  });
+}
 
 function viewerOf(req: FastifyRequest): string | null {
   const v = req.headers['x-woc-viewer'] ?? (req.query as any)?.v;
   const s = Array.isArray(v) ? v[0] : v;
   return typeof s === 'string' && VIEWER_ID_RE.test(s) ? s : null;
 }
-function supersededBy(instId: string, viewer: string | null): Superseded | null {
-  return (viewer && supersededViewers.get(instId)?.get(viewer)) || null;
+function supersededBy(instId: string, viewer: string | null, userId: string): Superseded | null {
+  const current = currentViewers.get(instId);
+  if (!current || (current.id === viewer && current.userId === userId)) return null;
+  return { by: `${current.username}（${current.device}）`, at: current.since };
 }
 const supersededBusy = (s: Superseded) => ({
-  error: `「${s.by}」已在别处打开这个实例，这个页面不能再操作；要在这里用，请点「在这里继续使用」`,
+  error: `「${s.by}」正在控制这个桌面，要操作请点「在这里操作」`,
   code: 'superseded',
 });
 
@@ -1120,26 +1571,31 @@ function deviceLabel(ua: string | undefined): string {
   return [os, br].filter(Boolean).join(' · ') || '另一台设备';
 }
 
-// 新的桌面连接（已过鉴权）：换了页面就把之前那个页面记为「被接管」并断开它的连接；同一页面断线重连照常放行。
+function scheduleViewerRelease(key: string, viewer: Viewer): void {
+  clearTimeout(viewer.release);
+  viewer.release = setTimeout(() => {
+    if (currentViewers.get(key) !== viewer || viewer.sockets.size) return;
+    currentViewers.delete(key);
+    controlHolders.delete(key);
+    notifyNativeControl(key);
+  }, VIEWER_RECONNECT_GRACE).unref();
+}
+
 function attachViewer(instId: string, viewer: string, u: User, device: string, socket: Socket): void {
   let cur = currentViewers.get(instId);
-  if (!cur || cur.id !== viewer) {
-    if (cur) {
-      let m = supersededViewers.get(instId);
-      if (!m) supersededViewers.set(instId, (m = new Map()));
-      m.set(cur.id, { by: `${u.username}（${device}）`, at: Date.now() });
-      if (m.size > SUPERSEDED_KEEP) m.delete(m.keys().next().value!);
-      for (const s of cur.sockets) s.destroy();
-      appendInstanceLog(instId, `[vnc] ${u.username}（${device}）打开了桌面，接管了 ${cur.username} 的页面（同一实例同一时间只在一处显示）`);
-    }
-    cur = { id: viewer, userId: u.id, username: u.username, sockets: new Set() };
+  if (!cur) {
+    cur = { id: viewer, userId: u.id, username: u.username, device, since: Date.now(), sockets: new Set() };
     currentViewers.set(instId, cur);
-    // 操作权跟着显示走：否则新页面要等旧页面的心跳过期（CONTROL_TTL）才能操作
     controlHolders.set(instId, { userId: u.id, username: u.username, at: Date.now() });
   }
   const c = cur;
+  clearTimeout(c.release);
+  for (const previous of c.sockets) previous.destroy();
   c.sockets.add(socket);
-  socket.once('close', () => c.sockets.delete(socket));
+  socket.once('close', () => {
+    c.sockets.delete(socket);
+    if (!c.sockets.size) scheduleViewerRelease(instId, c);
+  });
 }
 
 // 输入类接口（/type、/key、/paste-text、/paste-image）同样受控制权约束：此前只在前端盖只读遮罩，只读的一方
@@ -1149,15 +1605,88 @@ function attachViewer(instId: string, viewer: string, u: User, device: string, s
 // 已被别处接管的页面（见「单连接」）一律拒绝：同一账号在两处打开时控制权同属一人，挡不住它。
 // 返回拒绝的响应体，null = 可以操作。
 function claimControl(u: User, id: string, req: FastifyRequest): object | null {
-  const sup = supersededBy(id, viewerOf(req));
+  const key = displayKey(id, req);
+  const sup = supersededBy(key, viewerOf(req), u.id);
   if (sup) return supersededBusy(sup);
+  if (nativeDesktops.has(key) && !currentViewers.get(key)?.sockets.size) return { error: '请先点击桌面取得控制权' };
   const now = Date.now();
-  const h = controlHolders.get(id);
+  const h = controlHolders.get(displayKey(id, req));
   if (h && h.userId !== u.id && now - h.at <= CONTROL_TTL) return controlBusy(h.username);
-  controlHolders.set(id, { userId: u.id, username: u.username, at: now });
+  controlHolders.set(displayKey(id, req), { userId: u.id, username: u.username, at: now });
   return null;
 }
 const controlBusy = (holder: string) => ({ error: `「${holder}」正在操作，你当前为只读；要操作请先点「申请控制」`, holder });
+
+type SharedCapture = {
+  listeners: Set<ServerResponse>;
+  stop?: () => void;
+  deadline?: NodeJS.Timeout;
+  lastFrame?: Buffer;
+  lastPart?: Buffer;
+  lastSent?: number;
+};
+const sharedCaptures = new Map<string, SharedCapture>();
+
+app.get('/api/instances/:id/shared-desktop', async (req, reply) => {
+  const user = requireAuth(req, reply);
+  if (!user) return;
+  const id = (req.params as { id: string }).id;
+  if (!userCanAccess(user, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const key = displayKey(id, req);
+  const existing = sharedCaptures.get(key);
+  if (existing && existing.listeners.size >= 8) return reply.code(429).send({ error: '观看设备过多' });
+
+  const capture: SharedCapture = existing ?? { listeners: new Set() };
+  capture.listeners.add(reply.raw);
+  sharedCaptures.set(key, capture);
+  const finish = () => {
+    if (sharedCaptures.get(key) !== capture) return;
+    sharedCaptures.delete(key);
+    clearTimeout(capture.deadline);
+    capture.stop?.();
+    for (const listener of capture.listeners) listener.end();
+  };
+  reply.raw.once('close', () => {
+    capture.listeners.delete(reply.raw);
+    if (!capture.listeners.size) finish();
+  });
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+  });
+  if (capture.lastPart) reply.raw.write(capture.lastPart);
+  if (existing) return;
+  const resetDeadline = () => {
+    clearTimeout(capture.deadline);
+    capture.deadline = setTimeout(finish, 6000).unref();
+  };
+  resetDeadline();
+  const display = key.endsWith(':files') ? ':3' : key.endsWith(':weflow') ? ':2' : ':1';
+  try {
+    capture.stop = await captureSharedDesktop(screenInstance(inst, req), display, frame => {
+      if (sharedCaptures.get(key) !== capture) return;
+      resetDeadline();
+      const now = Date.now();
+      if (capture.lastSent && now - capture.lastSent < 5000 && capture.lastFrame?.equals(frame)) return;
+      // Each JPEG is prefixed with its length as an unsigned big-endian integer.
+      const part = Buffer.allocUnsafe(4 + frame.length);
+      part.writeUInt32BE(frame.length);
+      frame.copy(part, 4);
+      capture.lastFrame = frame;
+      capture.lastPart = part;
+      capture.lastSent = now;
+      for (const listener of capture.listeners) {
+        if (!listener.destroyed && !listener.writableNeedDrain) listener.write(part);
+      }
+    }, finish);
+    if (sharedCaptures.get(key) !== capture) capture.stop();
+  } catch { finish(); }
+});
 
 // 通过 xdotool 在实例容器内输入文字（绕过 VNC XKB keysym 容量限制，修复中文 IME 吞字）
 app.post('/api/instances/:id/type', async (req, reply) => {
@@ -1170,7 +1699,7 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await typeInInstance(findInstance(id)!, text);
+    await typeInInstance(screenInstance(findInstance(id)!, req), text, useWeFlow(req, id));
     return { ok: true };
   } catch (e: any) {
     return reply.code(500).send({ error: e?.message || '输入失败' });
@@ -1198,7 +1727,7 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   try {
     const body = await readBody(req, limit);
     if (!body.length) return reply.code(400).send({ error: '空图片' });
-    await pasteImageInInstance(inst, mime, body, largeOk);
+    await pasteImageInInstance(screenInstance(inst, req), mime, body, largeOk, useWeFlow(req, id));
     return { ok: true };
   } catch (e: any) {
     if (isPng && !largeOk && (Number(e?.statusCode) === 413 || e?.message === PASTE_IMAGE_PNG_TOO_BIG)) {
@@ -1210,22 +1739,102 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   }
 });
 
-// 应用里复制的图片 → 本机（粘贴图片的反方向）：只读容器剪贴板、不往应用里送任何输入，故不占控制权，
-// 只读的一方也能把图片取走（与能看到桌面画面一致）。
-app.get('/api/instances/:id/clipboard-image', async (req, reply) => {
-  reply.header('Cache-Control', 'no-store');
+// XFixes events carry no clipboard contents. The separate image endpoint is
+// called only after a recent copy gesture in the active desktop.
+app.get('/api/instances/:id/clipboard-events', async (req, reply) => {
   const u = requireAuth(req, reply);
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
   const inst = findInstance(id);
   if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const key = displayKey(id, req);
+  if (supersededBy(key, viewerOf(req), u.id)) return reply.code(409).send({ error: '桌面已在别处打开' });
+  reply.hijack();
+  reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  let closed = false;
+  let stop: (() => void) | undefined;
+  const close = () => { if (closed) return; closed = true; stop?.(); if (!reply.raw.destroyed) reply.raw.end(); };
+  reply.raw.on('close', close);
   try {
-    const png = await readClipboardImage(inst);
+    stop = await watchClipboardChanges(screenInstance(inst, req), useWeFlow(req, id), line => {
+      if (closed) return;
+      if (supersededBy(key, viewerOf(req), u.id)) { close(); return; }
+      reply.raw.write(line === 'changed' ? 'event: changed\ndata: 1\n\n' : ': keepalive\n\n');
+    }, close);
+    if (closed) stop();
+  } catch { close(); }
+});
+
+app.get('/api/instances/:id/file-drag-events', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  const id = (req.params as any).id;
+  if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  if (displayKey(id, req) !== `${id}:files`) return reply.code(400).send({ error: '仅文件管理器可使用' });
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  const key = displayKey(id, req);
+  if (supersededBy(key, viewerOf(req), u.id)) return reply.code(409).send({ error: '桌面已在别处打开' });
+  reply.hijack();
+  reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  let closed = false;
+  let stop: (() => void) | undefined;
+  const close = () => { if (closed) return; closed = true; stop?.(); if (!reply.raw.destroyed) reply.raw.end(); };
+  reply.raw.on('close', close);
+  try {
+    stop = await watchFileDrag(screenInstance(inst, req), line => {
+      if (closed) return;
+      if (supersededBy(key, viewerOf(req), u.id)) { close(); return; }
+      const event = JSON.parse(line);
+      if (event.type === 'files') {
+        const now = Date.now();
+        for (const [token, grant] of fileDragTickets) if (grant.expires < now) fileDragTickets.delete(token);
+        event.paths = event.paths.map((item: { path: string; name: string; directory: boolean }) => {
+          const ticket = randomBytes(32).toString('base64url');
+          if (fileDragTickets.size >= 4096) fileDragTickets.delete(fileDragTickets.keys().next().value!);
+          fileDragTickets.set(ticket, { id, path: item.path, archive: item.directory, expires: now + 120_000 });
+          return { ...item, ticket };
+        });
+      }
+      reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    }, close);
+    if (closed) stop();
+  } catch { close(); }
+});
+
+app.post('/api/instances/:id/file-drag-release', async (req, reply) => {
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  const id = (req.params as any).id;
+  if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  if (displayKey(id, req) !== `${id}:files`) return reply.code(400).send({ error: '仅文件管理器可使用' });
+  const busy = claimControl(u, id, req);
+  if (busy) return reply.code(409).send(busy);
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try { await releaseFileDrag(screenInstance(inst, req)); return { ok: true }; }
+  catch { return reply.code(503).send({ error: '文件拖拽状态释放失败' }); }
+});
+
+// 应用图片 → 本机剪贴板。读取使用当前显示会话，不占用远端控制权。
+app.get('/api/instances/:id/clipboard-image', async (req, reply) => {
+  reply.header('Cache-Control', 'no-store');
+  const u = requireAuth(req, reply);
+  if (!u) return;
+  const id = (req.params as any).id;
+  if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
+  const sup = supersededBy(displayKey(id, req), viewerOf(req), u.id);
+  if (sup) return reply.code(409).send(supersededBusy(sup));
+  const inst = findInstance(id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  try {
+    const png = await readClipboardImage(screenInstance(inst, req), useWeFlow(req, id));
     return reply.type('image/png').send(png);
   } catch (e: any) {
-    const msg = String(e?.message || '');
-    return reply.code(/没有图片/.test(msg) ? 422 : 500).send({ error: msg || '读取应用剪贴板图片失败' });
+    const message = e?.message || '读取剪贴板图片失败';
+    const status = /没有图片/.test(message) ? 422 : /超过 64 MiB/.test(message) ? 413 : 500;
+    return reply.type('application/json; charset=utf-8').code(status).send({ error: message });
   }
 });
 
@@ -1241,7 +1850,7 @@ app.post('/api/instances/:id/paste-text', { bodyLimit: 2 * 1024 * 1024 }, async 
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await pasteTextInInstance(findInstance(id)!, text);
+    await pasteTextInInstance(screenInstance(findInstance(id)!, req), text, useWeFlow(req, id));
     return { ok: true };
   } catch (e: any) {
     return reply.code(500).send({ error: e?.message || '粘贴失败' });
@@ -1258,7 +1867,7 @@ app.post('/api/instances/:id/key', async (req, reply) => {
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await keyInInstance(findInstance(id)!, key);
+    await keyInInstance(screenInstance(findInstance(id)!, req), key, useWeFlow(req, id));
     return { ok: true };
   } catch (e: any) {
     return reply.code(500).send({ error: e?.message || '按键失败' });
@@ -1725,20 +2334,45 @@ const proxy = httpProxy.createProxyServer({ changeOrigin: true, ws: true });
 // 控制权心跳只代表最近有键鼠操作，不能代表桌面是否仍在观看。Chrome 标签页进入后台后
 // 不再产生键鼠事件，但 VNC WebSocket 通常仍保持连接；soft watchdog 应把它视为活跃会话。
 const activeVncSockets = new Map<string, Set<Socket>>();
+const weflowDesktopLeases = new Map<string, ReturnType<typeof setInterval>>();
 
-function trackActiveVncSocket(instId: string, socket: Socket) {
-  let sockets = activeVncSockets.get(instId);
+function trackActiveVncSocket(displayKey: string, socket: Socket) {
+  let sockets = activeVncSockets.get(displayKey);
   if (!sockets) {
     sockets = new Set<Socket>();
-    activeVncSockets.set(instId, sockets);
+    activeVncSockets.set(displayKey, sockets);
+    if (displayKey.endsWith(':weflow')) {
+      const inst = findInstance(displayKey.slice(0, -':weflow'.length));
+      if (inst) {
+        void setWeFlowConsumer(inst, 'desktop', true);
+        if (!weflowDesktopLeases.has(displayKey)) {
+          const timer = setInterval(() => {
+            if (activeVncSockets.get(displayKey)?.size) void setWeFlowConsumer(inst, 'desktop', true);
+          }, 20_000);
+          timer.unref?.();
+          weflowDesktopLeases.set(displayKey, timer);
+        }
+      }
+    }
   }
   if (sockets.has(socket)) return;
   sockets.add(socket);
   socket.once('close', () => {
-    const current = activeVncSockets.get(instId);
+    const current = activeVncSockets.get(displayKey);
     if (!current) return;
     current.delete(socket);
-    if (current.size === 0) activeVncSockets.delete(instId);
+    if (current.size === 0) {
+      activeVncSockets.delete(displayKey);
+      const timer = weflowDesktopLeases.get(displayKey);
+      if (timer) {
+        clearInterval(timer);
+        weflowDesktopLeases.delete(displayKey);
+      }
+      if (displayKey.endsWith(':weflow')) {
+        const inst = findInstance(displayKey.slice(0, -':weflow'.length));
+        if (inst) void setWeFlowConsumer(inst, 'desktop', false);
+      }
+    }
   });
 }
 
@@ -1812,7 +2446,7 @@ async function healStuck(instId: string, detail: string): Promise<boolean> {
   appendInstanceLog(instId, `[vnc] ${detail}`);
   appendPanelLog('WARN', `实例「${inst.name}」(id=${instId}) ${detail}`);
   try {
-    await runInstance(inst, { keepImage: true }); // 自愈=重启，幂等：沿用当前镜像，绝不隐式换版
+    await restartInstance(inst);
   } catch (e: any) {
     appendPanelLog('ERROR', `实例「${inst.name}」(id=${instId}) 卡死自愈重启失败：${e?.message || e}`);
   } finally {
@@ -1851,28 +2485,31 @@ proxy.on('proxyReq', (proxyReq, req, res) => {
   if (auth) proxyReq.setHeader('authorization', auth);
   // 只盯 noVNC 页面本身：它出不来 = 实例服务卡住。其余资源 / 音频长轮询不计。
   const instId = (req as any)._wocInstId;
-  if (instId && (req.url || '').startsWith('/vnc/index.html')) watchUpstream(proxyReq, instId, '桌面页面', res);
+  if (instId && ((req as any)._wocDisplayKey || instId) === instId && (req.url || '').startsWith('/vnc/index.html')) watchUpstream(proxyReq, instId, '桌面页面', res);
 });
 proxy.on('proxyReqWs', (proxyReq, req, socket) => {
   scrubUpstreamHeaders(proxyReq);
   const auth = (req as any)._wocAuth;
   if (auth) proxyReq.setHeader('authorization', auth);
+  if ((req as any)._wocNativeShared) proxyReq.removeHeader('cookie');
   // 上游（实例 nginx → KasmVNC websockify）回 101 = ws 接收器接受了连接，桌面真正连上。
   // 卡死时这条不会出现（接收器停止 accept），即可定位"卡在面板→实例之间还是实例内部"。
   const instId = (req as any)._wocInstId;
-  if (instId) {
-    // 只盯 VNC 连接本身（/websockify）；音频桥等其它 ws 不计
-    const isVnc = (req.url || '').startsWith('/websockify');
+  const isVnc = (req.url || '').startsWith('/websockify');
+  if (instId && isVnc) {
+    const displayKey = (req as any)._wocDisplayKey || instId;
     proxyReq.on('upgrade', (_res: IncomingMessage, proxySocket: Socket) => {
-      trackActiveVncSocket(instId, req.socket as Socket);
+      trackActiveVncSocket(displayKey, req.socket as Socket);
       appendInstanceLog(instId, '[vnc] 上游已接受(101) · 桌面连接建立');
       // 客户端这侧一断，上游这侧跟着断。http-proxy 只在客户端「正常结束 / 出错」时才关上游，客户端套接字被
       // destroy（keepalive 判死、单连接接管时面板主动断开）时上游原样留着——实例里的 Xvnc 照旧当它在线：
       // 旧镜像（-AlwaysShared）上就是两条连接并存，正是要避免的泄漏 / 卡死条件
       (req.socket as Socket).once('close', () => proxySocket.destroy());
-      if (isVnc) watchGreeting(proxySocket, socket as Socket, instId);
+      // 仅主屏（微信 :1）纳入容器级卡死自愈，避免副屏 WeFlow (:2) / 文件屏 (:3) 冷启动或故障触发整个微信容器重启
+      if (displayKey === instId) watchGreeting(proxySocket, socket as Socket, instId);
     });
-    if (isVnc) {
+    // 只盯主屏 VNC 连接本身（/websockify）；副屏及音频桥等其它 ws 不计
+    if (displayKey === instId) {
       watchUpstream(proxyReq, instId, '桌面连接（websocket 升级）', socket, () => socket.destroy());
       proxyReq.once('response', (res: IncomingMessage) => {
         if ((res.statusCode || 0) >= 500) void onUpstreamDown(instId, `HTTP ${res.statusCode}`);
@@ -1955,14 +2592,18 @@ proxy.on('error', (_err, req, res) => {
 });
 
 // /desktop/:id/rest → rest（剥掉前缀与实例段）。返回 null 表示 url 非法。
-function parseDesktopUrl(rawUrl: string): { id: string; rest: string } | null {
+function parseDesktopUrl(rawUrl: string): { id: string; rest: string; weflow: boolean; files: boolean } | null {
   const m = rawUrl.match(/^\/desktop\/([0-9a-f]{6,})(\/.*|\?.*|)?$/);
   if (!m) return null;
   const id = m[1];
   let rest = m[2] || '/';
   if (rest.startsWith('?')) rest = '/' + rest;
   if (rest === '') rest = '/';
-  return { id, rest };
+  const weflow = id === "ad22dcbaa6" && (rest === "/weflow" || rest.startsWith("/weflow/") || rest.startsWith("/weflow?"));
+  const files = id === FILE_SCREEN_INSTANCE && (rest === '/files' || rest.startsWith('/files/') || rest.startsWith('/files?'));
+  if (weflow) rest = rest.slice(7) || "/";
+  if (files) rest = rest.slice(6) || '/';
+  return { id, rest, weflow, files };
 }
 
 const desktopHandler = (req: FastifyRequest, reply: FastifyReply) => {
@@ -1981,17 +2622,18 @@ const desktopHandler = (req: FastifyRequest, reply: FastifyReply) => {
   req.raw.url = parsed.rest;
   (req.raw as any)._wocAuth = basicAuth(inst);
   (req.raw as any)._wocInstId = inst.id;
-  proxy.web(req.raw, reply.raw, { target: instanceTarget(inst) });
+  (req.raw as any)._wocDisplayKey = parsed.files ? `${inst.id}:files` : parsed.weflow ? `${inst.id}:weflow` : inst.id;
+  proxy.web(req.raw, reply.raw, { target: parsed.files ? instanceTarget(inst).replace(':3000', ':3003') : parsed.weflow ? instanceTarget(inst).replace(":3000", ":3002") : instanceTarget(inst) });
 };
 
 app.all('/desktop/:id', desktopHandler);
 app.all('/desktop/:id/*', desktopHandler);
 
 // ---------- 静态 SPA + 前端路由回退 ----------
-await app.register(fstatic, { root: STATIC_DIR, wildcard: false, index: ['index.html'] });
+await app.register(fstatic, { root: STATIC_DIR, wildcard: true, index: ['index.html'] });
 app.setNotFoundHandler((req, reply) => {
   const url = req.raw.url || '';
-  if (url.startsWith('/api') || url.startsWith('/desktop')) {
+  if (url.startsWith('/api') || url.startsWith('/desktop') || /\.[^/]+$/.test(url.split('?')[0])) {
     return reply.code(404).send({ error: 'not found' });
   }
   return reply.sendFile('index.html');
@@ -2026,7 +2668,7 @@ function wsRejectThrottled(id: string, reason: string): boolean {
 
 await app.ready();
 
-app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+app.server.on('upgrade', async (req: IncomingMessage, socket: Socket, head: Buffer) => {
   // ⚠️ 这三道闸门此前一律「静默 socket.destroy()」，于是用户侧只看到桌面永远「重连中…」，
   // 而面板/实例日志里一个字都没有 —— issue #124 的诊断包就是这样：iframe 反复加载、
   // 容器里 KasmVNC 连一次 websocket 都没收到，却查不出被谁拦下。故每条拒绝路径都必须留痕。
@@ -2076,33 +2718,53 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
     return;
   }
   const inst = findInstance(parsed.id)!;
-  // 桌面连接（/websockify）带着页面的查看者标识（woc_viewer，见「单连接」）：取出来、从转发地址里去掉。
-  // 已被别处接管的页面（它的 noVNC 在自动重连）直接拒绝，免得把正在用的那一处踢掉；音频桥等其它 ws 不参与。
+  const key = parsed.files ? `${inst.id}:files` : parsed.weflow ? `${inst.id}:weflow` : inst.id;
   let viewer: string | null = null;
   const isVnc = parsed.rest.startsWith('/websockify');
+  const native = isVnc ? await nativeDesktop(key, inst) : undefined;
   if (isVnc) {
     const q = new URL(parsed.rest, 'http://x');
     const v = q.searchParams.get('woc_viewer');
     q.searchParams.delete('woc_viewer');
     parsed.rest = q.pathname + q.search;
     viewer = v && VIEWER_ID_RE.test(v) ? v : null;
-    if (supersededBy(inst.id, viewer)) {
+    if (!native && supersededBy(key, viewer, u.id)) {
       if (!wsRejectThrottled(inst.id, 'superseded')) {
-        appendInstanceLog(inst.id, '[vnc] 已被别处接管的页面在自动重连，已拒绝（该页面会提示「在这里继续使用」）');
+        appendInstanceLog(inst.id, '[vnc] 已有设备控制桌面，本设备进入观看模式');
       }
       socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
   }
+  let auth = basicAuth(inst);
+  if (native) {
+    if (!viewer || parsed.rest !== '/websockify') {
+      reject('原生共享桌面需要设备标识');
+      return;
+    }
+    // The direct hop skips the instance nginx, which normally strips cookies.
+    (req as any)._wocNativeShared = true;
+    socket.once('error', () => socket.destroy());
+    try {
+      auth = await attachNativeViewer(key, native, viewer, u, deviceLabel(req.headers['user-agent']), socket);
+    } catch (error) {
+      // A recreated container can come back without the patched VNC server.
+      // Probe again on the next connection instead of caching stale capability.
+      if (!native.viewers.size && nativeDesktops.get(key) === native) nativeDesktops.delete(key);
+      reject((error as Error).message);
+      return;
+    }
+  }
   req.url = parsed.rest;
-  (req as any)._wocAuth = basicAuth(inst);
+  (req as any)._wocAuth = auth;
   (req as any)._wocInstId = inst.id;
+  (req as any)._wocDisplayKey = key;
   // 远程桌面连接日志：记录每次 ws 连接尝试 / 上游接受(在 proxyReqWs 里) / 失败 / 关闭时长。
   // 与实例容器内 KasmVNC 的 "got client connection" 按时间对齐，即可看出卡在哪一段。
-  const ip = (req.socket && req.socket.remoteAddress) || '?';
+  const ip = await resolveClientIp(req.socket, req.headers);
   const uname = (u as any).username || '?';
-  // 没带标识的（面板升级前打开、还没刷新的旧页面）每条连接当一个新页面：能接管，但挡不住它重连
-  if (isVnc) attachViewer(inst.id, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
+  // 旧客户端没有设备标识时，仍可在空闲桌面建立连接。
+  if (isVnc && !native) attachViewer(key, viewer || `anon-${randomUUID()}`, u, deviceLabel(req.headers['user-agent']), socket);
   appendInstanceLog(inst.id, `[vnc] 连接尝试 user=${uname} ip=${ip}`);
   // 客户端侧 TCP keepalive（与上游侧成对，见 proxy.on('open')）：及时回收断网客户端留下的半开死连接
   try {
@@ -2112,9 +2774,9 @@ app.server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) =>
   }
   const t0 = Date.now();
   socket.on('close', () => appendInstanceLog(inst.id, `[vnc] 连接关闭（持续 ${Math.round((Date.now() - t0) / 1000)}s）`));
-  proxy.ws(req, socket, head, { target: instanceTarget(inst) }, (err: any) => {
+  proxy.ws(req, socket, head, { target: native?.kasm.target ?? (parsed.files ? instanceTarget(inst).replace(':3000', ':3003') : parsed.weflow ? instanceTarget(inst).replace(":3000", ":3002") : instanceTarget(inst)) }, (err: any) => {
     appendInstanceLog(inst.id, `[vnc] 连接失败：${err?.message || err}`);
-    if (err?.code === 'ECONNREFUSED' && (req.url || '').startsWith('/websockify')) void onUpstreamDown(inst.id, '拒绝连接');
+    if (key === inst.id && err?.code === 'ECONNREFUSED' && (req.url || '').startsWith('/websockify')) void onUpstreamDown(inst.id, '拒绝连接');
   });
 });
 
@@ -2148,6 +2810,7 @@ for (const pub of listInstances()) {
 // 体检：和面板不在同一网络的实例（旧版探测失败时建到 bridge 的，#103）在面板日志里点名，只提示不动实例
 void checkInstanceNetworks(listInstances()).catch(() => {});
 watchInstanceNetwork();
+startNotificationWatcher(() => listInstances().map((x) => findInstance(x.id)).filter((x): x is Instance => !!x));
 
 // 启动时清一次旧版本 woc 镜像：面板自更新会留下旧的 woc-panel 镜像（helper 用新镜像重建面板后，
 // 旧镜像不再被任何容器引用，但带 tag 不是 dangling，清不掉）——在这里回收，也作为周期性兜底。
@@ -2187,9 +2850,11 @@ function effectiveLimits(inst: Instance): { soft: number; hard: number } {
 // “当前有人在远程会话”同时看两类信号：VNC WebSocket 表示仍在观看，控制权心跳表示最近
 // 有键鼠操作。Chrome 后台标签页会停止交互心跳，但只要桌面连接仍在，就不能做 soft 重启。
 function hasActiveSession(id: string): boolean {
-  if (activeVncViewerCount(id) > 0) return true;
-  const h = controlHolders.get(id);
-  return !!h && Date.now() - h.at <= CONTROL_TTL;
+  return [id, `${id}:weflow`, `${id}:files`].some(key => {
+    if (activeVncViewerCount(key) > 0 || sharedCaptures.get(key)?.listeners.size) return true;
+    const holder = controlHolders.get(key);
+    return !!holder && Date.now() - holder.at <= CONTROL_TTL;
+  });
 }
 
 if (WATCHDOG_ENABLED) {
@@ -2202,8 +2867,7 @@ if (WATCHDOG_ENABLED) {
     appendInstanceLog(inst.id, `[看门狗] 自愈重启（${reason}）：${detail}`);
     appendPanelLog('WARN', `[看门狗] 实例「${inst.name}」(id=${inst.id}) 自愈重启（${reason}）：${detail}`);
     try {
-      await stopInstance(inst);
-      await runInstance(inst, { keepImage: true }); // 自愈幂等：沿用当前镜像，绝不因本地 :latest 变了就隐式升级
+      await restartInstance(inst);
       healthFails.delete(inst.id);
       app.log.info(`[watchdog] ${inst.containerName} 自愈完成（${reason}）`);
     } catch (e: any) {
@@ -2269,6 +2933,10 @@ if (WATCHDOG_ENABLED) {
 }
 
 await app.listen({ port: PORT, host: HOST });
+qualityJob = { phase: 'applying' };
+void Promise.all(listInstances().map(inst => applyDisplayQuality(inst, getDesktopQuality(), 'reconcile'))).then(() => {
+  qualityJob = { phase: 'ready' };
+}, (error: any) => { qualityJob = { phase: 'error', error: `显示设置恢复失败：${error?.message || error}` }; });
 console.log(`[panel] 监听 http://${HOST}:${PORT}  （多实例反代已就绪）· 版本 ${CURRENT_VERSION}`);
 appendPanelLog('INFO', `面板启动 · 版本 ${CURRENT_VERSION} · 监听 ${HOST}:${PORT}`);
 startUpdateChecker(); // 后台检测新版（best-effort，失败静默）

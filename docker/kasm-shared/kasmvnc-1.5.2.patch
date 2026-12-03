@@ -1,0 +1,429 @@
+diff --git a/common/rfb/EncCache.cxx b/common/rfb/EncCache.cxx
+index 8a8f84b..ad5a9f6 100644
+--- a/common/rfb/EncCache.cxx
++++ b/common/rfb/EncCache.cxx
+@@ -27,46 +27,39 @@ EncCache::EncCache() {
+ }
+ 
+ EncCache::~EncCache() {
++    clear();
+ }
+ 
+ void EncCache::clear() {
+-  std::map<EncId, const void *>::iterator it;
+-  for (it = cache.begin(); it != cache.end(); it++)
+-    free((void *) it->second);
+-
+-  cache.clear();
++    for (const auto &item : cache)
++        free(item.second.data);
++    cache.clear();
+ }
+ 
+ void EncCache::add(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                    uint32_t len, const void *data) {
++    const EncId id{type, x, y, w, h};
+ 
+-  EncId id;
+-
+-  id.type = type;
+-  id.x = x;
+-  id.y = y;
+-  id.w = w;
+-  id.h = h;
+-  id.len = len;
++    const auto [it, inserted] = cache.try_emplace(id, const_cast<void *>(data), len);
++    if (inserted)
++        return;
+ 
+-  cache[id] = data;
++    Entry &entry = it->second;
++    if (entry.data != data) {
++        free(entry.data);
++        entry.data = const_cast<void *>(data);
++    }
++    entry.len = len;
+ }
+ 
+ const void *EncCache::get(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                           uint32_t &len) const {
++    EncId id{.type = type, .x = x, .y = y, .w = w, .h = h};
+ 
+-  EncId id;
+-
+-  id.type = type;
+-  id.x = x;
+-  id.y = y;
+-  id.w = w;
+-  id.h = h;
+-
+-  std::map<EncId, const void *>::const_iterator it = cache.find(id);
++  const auto it = cache.find(id);
+   if (it == cache.end())
+-    return NULL;
++    return nullptr;
+ 
+-  len = it->first.len;
+-  return it->second;
++  len = it->second.len;
++  return it->second.data;
+ }
+diff --git a/common/rfb/EncCache.h b/common/rfb/EncCache.h
+index bfc8348..c3ef675 100644
+--- a/common/rfb/EncCache.h
++++ b/common/rfb/EncCache.h
+@@ -22,6 +22,8 @@
+ #define __RFB_ENCCACHE_H__
+ 
+ #include <map>
++#include <memory>
++#include <utility>
+ 
+ #include <rdr/types.h>
+ 
+@@ -30,36 +32,37 @@
+ 
+ namespace rfb {
+ 
+-  struct EncId {
+-    uint8_t type;
+-    uint16_t x, y, w, h;
+-    uint32_t len;
++    struct EncId {
++        uint8_t type;
++        uint16_t x, y, w, h;
+ 
+-    bool operator <(const EncId &other) const {
+-      return type < other.type ||
+-             x < other.x ||
+-             y < other.y ||
+-             w < other.w ||
+-             h < other.h;
+-    }
+-  };
++        bool operator<(const EncId &other) const {
++            return std::tie(type, x, y, w, h) < std::tie(other.type, other.x, other.y, other.w, other.h);
++        }
++    };
+ 
+-  class EncCache {
+-  public:
+-    EncCache();
+-    ~EncCache();
++    struct Entry {
++        void *data = nullptr;
++        uint32_t len = 0;
++    };
+ 
+-    void clear();
+-    void add(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+-             uint32_t len, const void *data);
+-    const void *get(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+-                    uint32_t &len) const;
++    class EncCache {
++    public:
++        EncCache();
++        ~EncCache();
+ 
+-    bool enabled;
++        EncCache(const EncCache &) = delete;
++        EncCache &operator=(const EncCache &) = delete;
+ 
+-  protected:
+-    std::map<EncId, const void *> cache;
+-  };
+-}
++        void clear();
++        void add(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t len, const void *data);
++        const void *get(uint8_t type, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t &len) const;
++
++        bool enabled;
++
++    protected:
++        std::map<EncId, Entry> cache;
++    };
++} // namespace rfb
+ 
+ #endif
+diff --git a/common/rfb/VNCSConnectionST.cxx b/common/rfb/VNCSConnectionST.cxx
+index 27f2fba..99f8a98 100644
+--- a/common/rfb/VNCSConnectionST.cxx
++++ b/common/rfb/VNCSConnectionST.cxx
+@@ -68,7 +68,7 @@ VNCSConnectionST::VNCSConnectionST(VNCServerST* server_, network::Socket *s, con
+     server(server_), updates(false),
+     updateRenderedCursor(false), removeRenderedCursor(false),
+     continuousUpdates(false), encodeManager(this, &VNCServerST::encCache, FFmpeg::get(), encoder_probe),
+-    needsPermCheck(false), pointerEventTime(0),
++    pointerEventTime(0),
+     clientHasCursor(false),
+     accessRights(AccessDefault), startTime(time(nullptr)), frameTracking(false),
+     udpFramesSinceFull(0), complainedAboutNoViewRights(false),
+@@ -132,7 +132,17 @@ VNCSConnectionST::~VNCSConnectionST()
+                                     peerEndpoint.buf,
+                                     (closeReason.buf) ? closeReason.buf : "");
+ 
+-  // Release any keys the client still had pressed
++  releaseInput();
++  server->clients.remove(this);
++  delete [] fenceData;
++  if (server->apimessager) {
++    server->apimessager->mainUpdateUserInfo(checkOwnerConn(), server->clients.size());
++    server->apimessager->mainClearBottleneckStats(peerEndpoint.buf);
++  }
++}
++
++void VNCSConnectionST::releaseInput()
++{
+   while (!pressedKeys.empty()) {
+     rdr::U32 keysym, keycode;
+ 
+@@ -140,25 +150,29 @@ VNCSConnectionST::~VNCSConnectionST()
+     keycode = pressedKeys.begin()->first;
+     pressedKeys.erase(pressedKeys.begin());
+ 
+-    vlog.debug("Releasing key 0x%x / 0x%x on client disconnect",
+-               keysym, keycode);
+     server->desktop->keyEvent(keysym, keycode, false);
+   }
+ 
+-  if (server->pointerClient == this)
++  if (server->pointerClient == this) {
++    server->desktop->pointerEvent(pointerEventPos, 0, false, false, 0, 0);
+     server->pointerClient = nullptr;
+-
+-  // Remove this client from the server
+-  server->clients.remove(this);
+-
+-  delete [] fenceData;
+-
+-  if (server->apimessager) {
+-    server->apimessager->mainUpdateUserInfo(checkOwnerConn(), server->clients.size());
+-    server->apimessager->mainClearBottleneckStats(peerEndpoint.buf);
+   }
+ }
+ 
++void VNCSConnectionST::recheckPerms()
++{
++  bool read = false, write = false, owner = false;
++  const bool exists = getPerms(read, write, owner);
++  if (!exists || !write) {
++    if (accessRights & WRITER_PERMS) releaseInput();
++    accessRights &= ~WRITER_PERMS;
++  } else {
++    accessRights |= WRITER_PERMS;
++  }
++  if (!exists || !read) accessRights &= ~AccessView;
++  else accessRights |= AccessView;
++  if (!exists) close("User was deleted");
++}
+ 
+ // Methods called from VNCServerST
+ 
+@@ -777,13 +791,7 @@ void VNCSConnectionST::pointerEvent(const Point& pos, int buttonMask, const bool
+ {
+   pointerEventTime = lastEventTime = time(nullptr);
+   server->lastUserInputTime = lastEventTime;
+-  if (!(accessRights & AccessPtrEvents)) {
+-    // This particular event is lost, but it's a corner case - you removed write access
+-    // from yourself, then added it back. The intended use is for multiple clients,
+-    // where the leader removes and adds back access for others, not himself.
+-    recheckPerms();
+-    return;
+-  }
++  if (!(accessRights & AccessPtrEvents)) return;
+   if (!rfb::Server::acceptPointerEvents) return;
+   if (!server->pointerClient || server->pointerClient == this) {
+     pointerEventPos = pos;
+@@ -817,10 +825,7 @@ void VNCSConnectionST::directMouseEvent(int dx, int dy, int buttonMask,
+ {
+   pointerEventTime = lastEventTime = time(nullptr);
+   server->lastUserInputTime = lastEventTime;
+-  if (!(accessRights & AccessPtrEvents)) {
+-    recheckPerms();
+-    return;
+-  }
++  if (!(accessRights & AccessPtrEvents)) return;
+   if (!rfb::Server::acceptPointerEvents)
+     return;
+   if (server->pointerClient && server->pointerClient != this)
+@@ -1353,30 +1358,6 @@ void VNCSConnectionST::writeFramebufferUpdate()
+   if (isCongested())
+     return;
+ 
+-  // Check for permission changes?
+-  if (needsPermCheck) {
+-    needsPermCheck = false;
+-
+-    bool read, write, owner, ret;
+-    ret = getPerms(read, write, owner);
+-    if (!ret) {
+-      close("User was deleted");
+-      return;
+-    }
+-
+-    if (!write) {
+-      accessRights &= ~WRITER_PERMS;
+-    } else {
+-      accessRights |= WRITER_PERMS;
+-    }
+-
+-    if (!read) {
+-      accessRights &= ~AccessView;
+-    } else {
+-      accessRights |= AccessView;
+-    }
+-  }
+-
+   if (!(accessRights & AccessView)) {
+     if (!complainedAboutNoViewRights) {
+       complainedAboutNoViewRights = true;
+diff --git a/common/rfb/VNCSConnectionST.h b/common/rfb/VNCSConnectionST.h
+index e8f9a10..240adb5 100644
+--- a/common/rfb/VNCSConnectionST.h
++++ b/common/rfb/VNCSConnectionST.h
+@@ -116,9 +116,7 @@ namespace rfb {
+     // or because the current cursor position has not been set by this client.
+     bool needRenderedCursor();
+ 
+-    void recheckPerms() {
+-        needsPermCheck = true;
+-    }
++    void recheckPerms();
+ 
+     network::Socket* getSock() { return sock; }
+     void add_changed(const Region& region) { updates.add_changed(region); }
+@@ -345,7 +343,7 @@ namespace rfb {
+ 
+     char user[USERNAME_LEN];
+     char kasmpasswdpath[4096];
+-    bool needsPermCheck;
++    void releaseInput();
+ 
+     time_t lastEventTime;
+     time_t pointerEventTime;
+diff --git a/common/rfb/VNCServerST.cxx b/common/rfb/VNCServerST.cxx
+index 21dde7b..0bc0b0a 100644
+--- a/common/rfb/VNCServerST.cxx
++++ b/common/rfb/VNCServerST.cxx
+@@ -73,7 +73,6 @@
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <string_view>
+-#include <sys/inotify.h>
+ #include <unistd.h>
+ #include <wordexp.h>
+ 
+@@ -236,19 +235,6 @@ VNCServerST::VNCServerST(const char* name_, SDesktop* desktop_, const video_enco
+   kasmpasswdpath[4095] = '\0';
+   wordfree(&wexp);
+ 
+-  if (kasmpasswdpath[0] && access(kasmpasswdpath, R_OK) == 0) {
+-    // Set up a watch on the password file
+-    inotify_fd = inotify_init();
+-    if (inotify_fd < 0)
+-      slog.error("Failed to init inotify");
+-
+-    int flags = fcntl(inotify_fd, F_GETFL, 0);
+-    fcntl(inotify_fd, F_SETFL, flags | O_NONBLOCK);
+-
+-    if (inotify_add_watch(inotify_fd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
+-      slog.error("Failed to set watch");
+-  }
+-
+   trackingClient[0] = 0;
+ 
+     if (watermarkData)
+@@ -354,6 +340,7 @@ void VNCServerST::removeSocket(network::Socket* sock) {
+ 
+ void VNCServerST::processSocketReadEvent(network::Socket* sock)
+ {
++  refreshUserPermissions();
+   // - Find the appropriate VNCSConnectionST and process the event
+   std::list<VNCSConnectionST*>::iterator ci;
+   for (ci = clients.begin(); ci != clients.end(); ci++) {
+@@ -1119,30 +1106,7 @@ void VNCServerST::writeUpdate()
+   encCache.clear();
+   encCache.enabled = clients.size() > 1;
+ 
+-  // Check if the password file was updated
+-  DEBUG_STOPWATCH(perm_check);
+-  bool permcheck = false;
+-  if (inotify_fd >= 0) {
+-    char buf[256];
+-    int ret = read(inotify_fd, buf, 256);
+-    int pos = 0;
+-    while (ret > 0) {
+-      const struct inotify_event * const ev = (struct inotify_event *) &buf[pos];
+-
+-      if (ev->mask & IN_IGNORED) {
+-        // file was deleted, set new watch
+-        if (inotify_add_watch(inotify_fd, kasmpasswdpath, IN_CLOSE_WRITE | IN_DELETE_SELF) < 0)
+-          slog.error("Failed to set watch");
+-      }
+-
+-      permcheck = true;
+-
+-      ret -= sizeof(struct inotify_event) - ev->len;
+-      pos += sizeof(struct inotify_event) - ev->len;
+-    }
+-  }
+-
+-  DEBUG_STOPWATCH_PRINT_US(slog, perm_check);
++  refreshUserPermissions();
+   if (apimessager) {
+       if (updateScreenshot) {
+           apimessager->mainUpdateScreen(pb);
+@@ -1160,9 +1124,6 @@ void VNCServerST::writeUpdate()
+       updateWatermark();
+ 
+   for (auto client : clients) {
+-    if (permcheck)
+-      client->recheckPerms();
+-
+     if (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_ALL ||
+         (trackingFrameStats == network::GetAPIMessager::WANT_FRAME_STATS_OWNER &&
+          client->is_owner()) ||
+@@ -1262,6 +1223,21 @@ const RenderedCursor* VNCServerST::getRenderedCursor()
+   return &renderedCursor;
+ }
+ 
++void VNCServerST::refreshUserPermissions()
++{
++  if (!kasmpasswdpath[0]) return;
++  // The API replaces the file atomically. Check before handling input even if
++  // the client is idle, congested, or has no pending screen updates.
++  struct stat current{};
++  if (stat(kasmpasswdpath, &current) != 0) current = {};
++  if (current.st_dev == permissionsFile.st_dev &&
++      current.st_ino == permissionsFile.st_ino &&
++      current.st_ctim.tv_sec == permissionsFile.st_ctim.tv_sec &&
++      current.st_ctim.tv_nsec == permissionsFile.st_ctim.tv_nsec) return;
++  permissionsFile = current;
++  for (auto client : clients) client->recheckPerms();
++}
++
+ void VNCServerST::getConnInfo(ListConnInfo * listConn)
+ {
+   listConn->Clear();
+diff --git a/common/rfb/VNCServerST.h b/common/rfb/VNCServerST.h
+index df2f0aa..877488a 100644
+--- a/common/rfb/VNCServerST.h
++++ b/common/rfb/VNCServerST.h
+@@ -25,6 +25,7 @@
+ #define __RFB_VNCSERVERST_H__
+ 
+ #include <sys/time.h>
++#include <sys/stat.h>
+ 
+ #include <network/Socket.h>
+ #include <rfb/Blacklist.h>
+@@ -288,7 +289,8 @@ namespace rfb {
+     Timer frameTimer;
+     Timer screenshotTimer;
+ 
+-    int inotify_fd{-1};
++    void refreshUserPermissions();
++    struct stat permissionsFile{};
+ 
+     network::GetAPIMessager *apimessager;
+ 

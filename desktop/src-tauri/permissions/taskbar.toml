@@ -1,0 +1,64 @@
+[[permission]]
+identifier = "allow-remote-image-copy"
+description = "Copies an image from the active WeChat desktop after a recent user gesture."
+commands.allow = ["begin_remote_image_copy", "finish_remote_image_copy"]
+
+[[permission]]
+identifier = "allow-remote-file-drag"
+description = "Starts a native drag of authorized remote files."
+commands.allow = ["start_remote_file_drag"]
+
+[[permission]]
+identifier = "allow-remote-copy-test-state"
+description = "Reports clipboard regression state only in automation instances."
+commands.allow = ["remote_copy_test_state"]
+
+[[permission]]
+identifier = "allow-set-taskbar-unread"
+description = "Allows the 云微 web client to update its taskbar or Dock unread badge."
+commands.allow = ["set_taskbar_unread"]
+
+[[permission]]
+identifier = "allow-set-desktop-notification"
+description = "Allows the 云微 web client to deliver a filtered WeChat notification to its native desktop shell."
+commands.allow = ["set_desktop_notification"]
+
+[[permission]]
+identifier = "allow-get-taskbar-unread-state"
+description = "Allows automated verification of the 云微 taskbar unread state."
+commands.allow = ["get_taskbar_unread_state"]
+
+[[permission]]
+identifier = "allow-set-desktop-default-route"
+description = "Allows the 云微 web client to set the WeChat route opened from the tray icon."
+commands.allow = ["set_desktop_default_route"]
+
+[[permission]]
+identifier = "allow-set-tray-preview-hovered"
+description = "Allows the local tray preview to keep itself open while hovered."
+commands.allow = ["set_tray_preview_hovered"]
+
+[[permission]]
+identifier = "allow-open-tray-message"
+description = "Allows the local tray preview to open a validated WeChat message route."
+commands.allow = ["open_tray_message"]
+
+[[permission]]
+identifier = "allow-dismiss-tray-messages"
+description = "Allows the local tray preview to dismiss one or all unread reminders."
+commands.allow = ["dismiss_tray_message", "dismiss_all_tray_messages"]
+
+[[permission]]
+identifier = "allow-open-download-path"
+description = "Allows the desktop download toast to open a completed file or reveal it in Downloads."
+commands.allow = ["open_download_path"]
+
+[[permission]]
+identifier = "allow-show-tray-preview-for-test"
+description = "Exercises native tray preview layout only when launched with an automation port."
+commands.allow = ["show_tray_preview_for_test"]
+
+[[permission]]
+identifier = "allow-get-desktop-runtime-state"
+description = "Reads native window and shortcut state only in an automation instance."
+commands.allow = ["get_desktop_runtime_state"]

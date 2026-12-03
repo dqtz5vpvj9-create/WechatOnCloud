@@ -119,7 +119,8 @@ ENV LANG=zh_CN.UTF-8 \
 #  (3) 读浏览器剪贴板时个别条目 getType() 抛错（kasmtech/KasmVNC#373）不再变成未处理的 Promise 拒绝、弹致命浮层。
 # 补丁按特征串匹配，客户端换了实现就直接构建失败，不会悄悄失效（详见 woc-www-patch.sh）。
 COPY woc-www-patch.sh /woc/
-RUN chmod 755 /woc/woc-www-patch.sh && /woc/woc-www-patch.sh
+RUN chmod 755 /woc/woc-www-patch.sh && /woc/woc-www-patch.sh && rm -f /woc/woc-www-patch.sh
+# Keep the patched client markers; omit the build-only helper from the runtime.
 
 # KasmVNC 不再去取 image/png 剪贴板（#165「大于 1M 的图片粘贴卡死」、#159「QQ Ctrl+V 黑屏、重启才恢复」）。
 # Xvnc 在 CLIPBOARD 一换主人就按 DLP_ClipTypes（默认 text/html,image/png）去取内容、准备同步给浏览器，
@@ -164,6 +165,11 @@ RUN chmod 755 /woc/wechat-ctl.sh
 # 微信委托回 wechat-ctl.sh、其它应用各自实现）。app-defs.sh 是被 source 的、不需可执行位。
 COPY app-defs.sh app-ctl.sh /woc/
 RUN chmod 644 /woc/app-defs.sh && chmod 755 /woc/app-ctl.sh
+
+# WeChat inherits session settings, not instance-control metadata or VNC secrets.
+# exec in the wrapper keeps application lifecycle semantics unchanged.
+COPY wechat-env.sh /woc/wechat-env.sh
+RUN chmod 755 /woc/wechat-env.sh
 
 # openbox 会话启动时执行此脚本：等待微信就绪 + 常驻拉起微信 + 最小化自动复原看守
 COPY autostart /defaults/autostart

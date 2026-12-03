@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { api, appProfile, fmtUploadSize, provisionProgressText, VIEWER_ID, type Superseded } from '../api';
+import { useNavigate, useParams, type NavigateOptions } from 'react-router-dom';
+import { api, appProfile, fmtUploadSize, provisionProgressText, VIEWER_ID, WEFLOW_SCREEN, FILES_SCREEN, type Superseded } from '../api';
+import { SharedDesktop } from '../SharedDesktop';
 import { browserImageCodec, fitPasteImage, pasteImageWithFallback } from '../pasteImage';
+import { copyImageToLocalClipboard } from '../copyImage';
+import { installSafariClipboard } from '../safariClipboard';
+import { installAutomaticImageCopy, type ImageCopyStatus } from '../automaticImageCopy';
+import { connectDisplayQuality, QualityToggle, useDisplayQuality } from '../displayQuality';
 import { useUI } from '../ui';
 import { useAuth } from '../auth';
-import { useInstances } from '../AppShell';
+import { NotificationToggle, ThemeToggle, useInstances } from '../AppShell';
 import { IcFolder, IcKeyboard, IcClipboard, IcVolume, IcVolumeOff, IcMic, IcImage, IcRestart, IcUpload, IcDownload, IcClose, IcCheck } from '../icons';
 import { VncAudio } from '../vncAudio';
+import { installFileDragOut } from '../fileDragOut';
 import { RowMenu, type RowMenuItem } from '../parts';
 
 // KasmVNC noVNC 页面；反代按实例隔离：/desktop/<id>/* → 对应容器，注入凭据。
-// ws 地址带上本页的查看者标识（noVNC 先解码 path 再拼进地址），面板据此做「同一实例只在一处显示」，转发前会去掉。
+// ws 地址带上本页的设备标识，供面板区分控制端和观看端。
 function desktopUrl(id: string) {
+  const prefix = WEFLOW_SCREEN ? `/desktop/${id}/weflow` : FILES_SCREEN ? `/desktop/${id}/files` : `/desktop/${id}`;
   return (
-    `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
+    `${prefix}/vnc/index.html?autoconnect=1&path=${prefix.slice(1)}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
     '&reconnect=true&reconnect_delay=2000&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
   );
 }
@@ -22,7 +29,7 @@ function desktopUrl(id: string) {
 // - compositionend（中文提交）→ 经 xclip+xdotool 转发（绕开 VNC keysym 容量上限）。
 // - 转发未完成期间（队列活跃），把后续可见字符 + 回车/退格也串进同一队列按序送出 →
 //   彻底消除"中文走异步、数字走 keysym 抢跑"导致的"你好123→23"丢字。
-// - 队列空闲时不干预：英文/数字仍走原生 keysym，零延迟。
+// - 数字依据 beforeinput 的实际文字提交转发，避免把选词按键当正文；英文保留原生 keysym。
 // 返回清理函数（切回转发模式 / 重连 / 卸载时移除监听）。
 function installSeamlessIme(
   win: Window,
@@ -83,19 +90,28 @@ function installSeamlessIme(
   };
 
   // 捕获阶段（iframe window 最外层）抢先拦截，赶在 noVNC 之前 → stopImmediatePropagation 阻止它发 keysym。
-  // 关键：队列活跃（有中文正在转发）时，只接管【数字】、空格和回车/退格——它们不参与拼音合成、且是原"混数字丢字"的祸首；
+  // 数字键只保留本机默认行为，由 beforeinput 判断是否实际输入了数字。
+  // 队列活跃（有中文正在转发）时，接管空格和回车/退格以保序；
   // 字母绝不接管，否则会把下一个词的拼音首字母（如"呀"的 y）当成字面字符抢走，造成"你好y呀"。字母交给输入法合成。
   const onKeyDownCapture = (ev: Event) => {
     const e = ev as KeyboardEvent;
-    if (e.isComposing) return; // 拼音合成中，交给输入法（候选数字选词也在此放行）
-    if (e.ctrlKey || e.altKey || e.metaKey) return; // 快捷键放行
-    if (!active()) return; // 没有中文在转发 → 不接管（英文/数字走原生 keysym，零延迟）
-    if (/^[0-9]$/.test(e.key)) {
-      e.preventDefault();
+    if (e.isComposing || composing || e.keyCode === 229) {
+      // WebKit can finish composition before delivering the candidate keydown.
+      // Keep both the HTTP queue and Kasm's keysym handler out of IME keys;
+      // preserve the browser default so candidate selection still works.
       e.stopImmediatePropagation();
-      queue.push({ kind: 'text', data: e.key });
-      drain();
-    } else if (e.key === ' ' && e.keyCode !== 229 && !e.shiftKey) {
+      return;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return; // 快捷键放行
+    if (/^[0-9]$/.test(e.key)) {
+      // A candidate key may arrive after compositionend with ordinary flags.
+      // Never infer inserted text from it. Stopping JS propagation keeps Kasm
+      // from sending a keysym while the native IME/default insertion proceeds.
+      if (e.target === doc.getElementById('noVNC_keyboardinput')) e.stopImmediatePropagation();
+      return;
+    }
+    if (!active()) return;
+    if (e.key === ' ' && e.keyCode !== 229 && !e.shiftKey) {
       // 拼音上屏后紧接着按空格（issue #155「连点空格，空格出现在文字之前」）：上屏那一下空格在合成中、已放行，
       // 下一下不在合成中，KasmVNC 只把 keyCode 229 和数字键当输入法交互，空格会立刻按 keysym 直发、抢在还在走
       // HTTP 转发的中文前面。229 = 输入法自己处理了这个键（如全角空格），成品走 beforeinput，那边会按序接管。
@@ -120,14 +136,14 @@ function installSeamlessIme(
   // 不经合成、直接插进输入框的文字：不少输入法的全角标点（，。？）、系统表情面板、语音输入都这样进来。
   // noVNC 对它们走「输入框差分 → 逐字 keysym」：非 ASCII 字符要临时映射键码，实测会丢；keysym 又经 websocket 直达，
   // 会抢在走 HTTP 转发的中文前面（实测依次输入「你好」「，」「世界」「。」，远端收到「。你好世界」）。
-  // 在插入前截下，与中文走同一个有序队列。ASCII 只在队列忙时接管（保证顺序），空闲时照旧走 keysym，零延迟。
+  // 在插入前截下，与中文走同一个有序队列。数字始终按实际提交处理，其余 ASCII 在队列忙时接管。
   const onBeforeInput = (ev: Event) => {
     const e = ev as InputEvent;
     if (e.isComposing || composing) return; // 合成中的文字在 compositionend 统一转发
     if (e.inputType !== 'insertText' && e.inputType !== 'insertReplacementText') return;
     if (e.target !== doc.getElementById('noVNC_keyboardinput')) return;
     const data = e.data ?? e.dataTransfer?.getData('text/plain') ?? '';
-    if (!data || (/^[\x20-\x7e]*$/.test(data) && !active())) return;
+    if (!data || (/^[\x20-\x7e]*$/.test(data) && !/^[0-9]+$/.test(data) && !active())) return;
     e.preventDefault(); // 不插入输入框：noVNC 不会再按 keysym 发一遍，它的差分基准也保持一致
     pushText(data);
     drain();
@@ -206,7 +222,7 @@ function installSeamlessIme(
 // 根本不同步剪贴板），就把本机文字贴进去；否则按原样在容器里 Ctrl+V，应用内复制粘贴保留应用自己的格式。
 // 等 paste 的上限：Chrome 的 paste 与按键同一任务到达，根本用不到；它只兜「这次按键不会有 paste」（如焦点不在
 // 可编辑处时部分浏览器不派发）和慢浏览器，太长会让这类情况每次粘贴都慢半拍。
-const PASTE_EVENT_WAIT_MS = 400;
+const PASTE_EVENT_WAIT_MS = 250;
 const LATE_PASTE_MS = 2000; // 一次按键做出决定之后，这么久之内到达、又没有按键在等的 paste 视为回声
 function installPasteBridge(
   win: Window,
@@ -239,6 +255,10 @@ function installPasteBridge(
     if (e.repeat) {
       e.preventDefault();
       return;
+    }
+    const ae = doc.activeElement as HTMLElement | null;
+    if (!ae || (!/^(INPUT|TEXTAREA)$/.test(ae.tagName) && !ae.isContentEditable)) {
+      doc.getElementById('noVNC_keyboardinput')?.focus({ preventScroll: true });
     }
     // 上一次还没等到 paste 又按了一次：上一次按「没有 paste」粘容器剪贴板，按几次就粘几次
     if (pending) settle(handlers.onPlainPaste);
@@ -326,6 +346,8 @@ interface ClipState {
   remoteNewer: boolean; // 容器有更新的内容但没能写进本机（如当时页面没焦点）
   typed: { text: string; at: number }[]; // 近几秒借用剪贴板打的字
   lastLocal: string | null; // 上次粘贴时见到的本机剪贴板文字
+  safariWrittenText?: string | null; // Safari 桥刚写成功的远端文本，避免 KasmVNC 重复写失败反向锁死 remoteNewer
+  safariWrittenAt?: number;
 }
 const TYPED_WINDOW_MS = 5000;
 function noteTyped(st: ClipState, text: string) {
@@ -363,7 +385,8 @@ function installClipboardGuard(win: Window, st: ClipState): () => void {
       await doWrite();
       st.remoteNewer = false;
     } catch (e) {
-      st.remoteNewer = true;
+      const dup = text !== null && text === st.safariWrittenText && Date.now() - (st.safariWrittenAt || 0) < 4000;
+      if (!dup) st.remoteNewer = true;
       throw e;
     }
   };
@@ -387,7 +410,20 @@ function installClipboardGuard(win: Window, st: ClipState): () => void {
       return t;
     });
   st.guarded = true;
+  const stopSafariClipboard = installSafariClipboard(win, (items) => orig.write.call(clip, items), (text) => {
+    if (isTransientClip(st, text)) return false;
+    st.remoteText = text;
+    st.remoteNewer = true;
+    return true;
+  }, (text, error) => {
+    if (st.remoteText === text) st.remoteNewer = !!error;
+    if (!error) {
+      st.safariWrittenText = text;
+      st.safariWrittenAt = Date.now();
+    }
+  });
   return () => {
+    stopSafariClipboard();
     for (const k of ['write', 'writeText', 'read', 'readText']) delete c[k];
   };
 }
@@ -395,7 +431,10 @@ function installClipboardGuard(win: Window, st: ClipState): () => void {
 function shouldPasteLocal(st: ClipState, text: string, localIsFresh: boolean, doc: Document | null | undefined): boolean {
   let local: boolean;
   if (st.guarded) {
-    local = !st.remoteNewer && text !== st.remoteText;
+    // 切回页面且本机剪贴板出现新文字时（不同于上次本机文本也不同于远端文本），优先尊重用户显式粘贴，防止 remoteNewer 永久锁死
+    local = (localIsFresh && text !== st.lastLocal && text !== st.remoteText)
+      ? true
+      : (!st.remoteNewer && text !== st.remoteText);
   } else {
     // 没有剪贴板 API：本机内容推不上去，容器内容也下不来。本机自回到页面后有过新复制（与上次粘贴时见到的不同）、
     // 且与 KasmVNC 收到的容器剪贴板文字不同，才算本机新；在应用里复制过（Ctrl+C / 右键）则以容器为准。
@@ -413,6 +452,10 @@ function shouldPasteLocal(st: ClipState, text: string, localIsFresh: boolean, do
 interface TFile {
   name: string;
   size: number;
+  mtime?: number;
+  source?: 'desktop' | 'wechat';
+  path?: string;
+  kind?: 'file' | 'directory';
 }
 function humanSize(n: number) {
   if (n < 1024) return n + ' B';
@@ -542,13 +585,22 @@ const MenuIcon = (
 
 export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { id } = useParams<{ id: string }>();
-  const nav = useNavigate();
+  const navigate = useNavigate();
+  const nav = useCallback((path: string, options?: NavigateOptions) => {
+    if (WEFLOW_SCREEN || FILES_SCREEN) {
+      if (options?.replace) window.location.replace(path);
+      else window.location.assign(path);
+    } else navigate(path, options);
+  }, [navigate]);
   const { user } = useAuth();
   const { toast, confirm } = useUI();
   const { instances, loaded, reload } = useInstances();
   const isAdmin = user?.role === 'admin';
 
   const [frameLoaded, setFrameLoaded] = useState(false);
+  const [imageCopyStatus, setImageCopyStatus] = useState<ImageCopyStatus>(null);
+  // Native window visibility does not own the remote connection lifecycle.
+  // Alt/Option+W must retain the iframe/socket for any duration of hiding.
   // iframe 每载入一个新文档就 +1。iframe 会在页内自行换文档：实例短暂不可用时反代先回「自动重连」页，它 3s 后
   // location.reload() 进 noVNC（重启 / 升级 / 自愈 / 断线后的整页重连都可能碰上）。这时 frameLoaded 早已是 true，
   // setFrameLoaded(true) 不触发重渲染——所以凡是往 iframe 的 window / document 挂监听的 effect 都必须依赖 frameGen，
@@ -559,6 +611,13 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const [dragging, setDragging] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [files, setFiles] = useState<TFile[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState('');
+  const [filePath, setFilePath] = useState('');
+  const currentFilePath = useRef('');
+  const fileRequest = useRef<{ id: string; path: string; promise: Promise<void> } | null>(null);
+  const filesInstance = useRef(id);
+  filesInstance.current = id;
   const [showClip, setShowClip] = useState(false);
   const [clipText, setClipText] = useState('');
   // 中文输入模式：'forward'=底部输入条转发（默认，最稳）；'seamless'=无感（直接在微信里打，提交后转发）。
@@ -602,7 +661,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   // 自动回车会让文本一进框就被发出去，也让 Shift+回车换行之外的编辑很别扭。
   const [autoEnter, setAutoEnter] = useState(() => {
     try {
-      return window.localStorage.getItem('woc_ime_auto_enter') !== '0';
+      return WEFLOW_SCREEN ? window.localStorage.getItem('woc_weflow_auto_enter') === '1' : window.localStorage.getItem('woc_ime_auto_enter') !== '0';
     } catch {
       return true;
     }
@@ -611,7 +670,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     const v = !autoEnter;
     setAutoEnter(v);
     try {
-      window.localStorage.setItem('woc_ime_auto_enter', v ? '1' : '0');
+      window.localStorage.setItem(WEFLOW_SCREEN ? 'woc_weflow_auto_enter' : 'woc_ime_auto_enter', v ? '1' : '0');
     } catch {
       /* ignore */
     }
@@ -638,12 +697,17 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const [imeSending, setImeSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(''); // 进行中的上传进度文案（「37%」「(2/5) 80%」）
-  const uploadQueue = useRef<File[]>([]);
+  const uploadQueue = useRef<{ file: File; send: boolean }[]>([]);
   const uploadBusy = useRef(false);
   const [starting, setStarting] = useState(false);
   const [control, setControl] = useState<{ free: boolean; mine: boolean; holder: string | null } | null>(null);
-  // 本页面已被别处打开的页面接管（同一实例同一时间只在一处显示）：不再显示桌面，等用户点「在这里继续使用」
   const [superseded, setSuperseded] = useState<Superseded | null>(null);
+  const [sharedVncInstance, setSharedVncInstance] = useState<string>();
+  const sharedVnc = sharedVncInstance === id && !!id;
+  const showSharedCapture = !!superseded && !sharedVnc;
+  const controlRevision = useRef(0);
+  const controlRequest = useRef<{ id: string } | null>(null);
+  const [takingControl, setTakingControl] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'bg' | 'font'>('bg');
   const [bgList, setBgList] = useState<string[]>([]);
@@ -656,6 +720,47 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const fontInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  useEffect(() => {
+    if (!id || !('__TAURI__' in window)) return;
+    let last = 0;
+    const logWindowState = (event: Event) => {
+      if (Date.now() - last < 500) return;
+      last = Date.now();
+      let framePath = 'unavailable';
+      let state = '';
+      try {
+        const doc = frameRef.current?.contentDocument;
+        framePath = doc?.location.pathname || 'empty';
+        state = doc?.documentElement.className || '';
+      } catch { /* Cross-origin authentication can temporarily replace the frame. */ }
+      void api.clientLog(id, `[window] ${event.type} visible=${document.visibilityState} focus=${document.hasFocus()} viewer=${VIEWER_ID.slice(0, 8)} frame=${framePath} state=${state.slice(0, 120)}`);
+    };
+    window.addEventListener('focus', logWindowState);
+    window.addEventListener('blur', logWindowState);
+    window.addEventListener('pageshow', logWindowState);
+    document.addEventListener('visibilitychange', logWindowState);
+    return () => {
+      window.removeEventListener('focus', logWindowState);
+      window.removeEventListener('blur', logWindowState);
+      window.removeEventListener('pageshow', logWindowState);
+      document.removeEventListener('visibilitychange', logWindowState);
+    };
+  }, [id]);
+  useEffect(() => {
+    let attempts = 0;
+    const onNestedPanel = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (!id || !frame || event.source !== frame.contentWindow || event.origin !== window.location.origin
+          || event.data?.action !== 'woc-panel-in-desktop') return;
+      void api.clientLog(id, `阻止面板嵌入桌面（path=${String(event.data.path || '').slice(0, 160)}）`);
+      if (event.data.path === '/login') { window.location.assign('/login'); return; }
+      setFrameLoaded(false);
+      if (++attempts > 2) { setLoadStuck(true); return; }
+      frame.contentWindow?.location.replace(desktopUrl(id));
+    };
+    window.addEventListener('message', onNestedPanel);
+    return () => window.removeEventListener('message', onNestedPanel);
+  }, [id]);
   const dragDepth = useRef(0);
   const lastBeat = useRef(0);
   const audioRef = useRef<VncAudio | null>(null);
@@ -678,6 +783,17 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const offline = inst ? inst.runtime !== 'running' : false;
   const installed = !!inst && inst.wechat.installed && inst.wechat.phase !== 'downloading';
   const showVnc = !!inst && !offline && installed;
+  const { state: displayQuality, constrained } = useDisplayQuality();
+  useEffect(() => {
+    if (!FILES_SCREEN || !id || !showVnc || !frameLoaded || !frameRef.current) return;
+    return installFileDragOut(frameRef.current, id, message => toast(message, 'error'));
+  }, [id, showVnc, frameLoaded, frameGen, toast]);
+  useEffect(() => {
+    if (!showVnc || !frameLoaded) return;
+    const win = frameRef.current?.contentWindow;
+    if (!win) return;
+    try { return connectDisplayQuality(win, displayQuality.quality, constrained); } catch { return; }
+  }, [showVnc, frameLoaded, frameGen, displayQuality.quality, constrained]);
 
   // 切换实例时重置内嵌态
   useEffect(() => {
@@ -685,6 +801,10 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     setLoadStuck(false);
     setShowFiles(false);
     setFiles([]);
+    currentFilePath.current = '';
+    setFilePath('');
+    setFilesLoading(false);
+    setFilesError('');
     setShowClip(false);
     setClipText('');
     setImeText('');
@@ -787,37 +907,159 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showVnc]);
 
-  // 控制权（交互驱动的心跳软锁）：每 3s 只读轮询当前操作者；超 TTL 自动释放。
+  const focusFrame = useCallback(() => {
+    const frame = frameRef.current;
+    if (!frame || frame.hidden || !document.hasFocus()) return;
+    try {
+      frame.focus();
+      frame.contentWindow?.focus();
+      frame.contentDocument?.getElementById('noVNC_keyboardinput')?.focus();
+    } catch {
+      /* Authentication can temporarily replace the same-origin frame. */
+    }
+  }, []);
+
+  const takeControl = useCallback(async () => {
+    if (!id || controlRequest.current?.id === id) return;
+    const request = { id };
+    controlRequest.current = request;
+    setTakingControl(true);
+    controlRevision.current++;
+    try {
+      const r = await api.controlTake(id);
+      if (controlRequest.current !== request) return;
+      setControl({ free: false, mine: r.mine, holder: r.holder });
+      lastBeat.current = Date.now();
+      setSuperseded(null);
+      focusFrame();
+    } catch (e: any) {
+      if (controlRequest.current === request) toast(e.message || '接管失败', 'error');
+    } finally {
+      if (controlRequest.current === request) {
+        controlRevision.current++;
+        controlRequest.current = null;
+        setTakingControl(false);
+      }
+    }
+  }, [id, focusFrame, toast]);
+
+  // 切回前台时单独确认控制权；常规轮询只更新显示。
   useEffect(() => {
     if (!showVnc || !id) {
       setControl(null);
       return;
     }
     let alive = true;
-    const poll = async () => {
-      if (document.hidden) return;
+    let away = document.hidden;
+    let nativeHidden = false;
+    let backgroundRevision = 0;
+    let blurTimer: ReturnType<typeof setTimeout>;
+    let controlEvents: EventSource | undefined;
+    let disconnectedSince = 0;
+    let nextRetry = 0;
+    let retryDelay = 2000;
+    const foreground = () => !nativeHidden && !document.hidden && document.hasFocus();
+    const poll = async (shouldTake?: () => boolean) => {
+      if (controlRequest.current || (!shouldTake && (nativeHidden || document.hidden))) return;
+      const revision = controlRevision.current;
       try {
         const r = await api.controlStatus(id);
-        if (!alive) return;
+        if (!alive || revision !== controlRevision.current) return;
+        setSharedVncInstance(r.sharedVnc ? id : undefined);
+        if (r.sharedVnc && !controlEvents) {
+          controlEvents = new EventSource(api.controlEventsUrl(id));
+          controlEvents.onmessage = () => void poll();
+        }
         setControl(r);
-        const sup = r.superseded;
-        if (sup) setSuperseded((prev) => prev ?? sup); // 只认第一次，免得每次轮询都重渲染
-        if (!r.free && !r.mine) frameRef.current?.blur(); // 只读：移开键盘焦点
+        setSuperseded(r.superseded ?? null);
+        // Kasm navigates away from its RFB client on idle timeout. That
+        // terminal page cannot reconnect or register a viewer for control/take.
+        const frame = frameRef.current;
+        const doc = frame?.contentDocument;
+        const entry = new URL(desktopUrl(id), window.location.origin);
+        const terminal = new URL('disconnected.html', entry);
+        const classes = doc?.documentElement.classList;
+        const stopped = doc?.URL === entry.href && classes?.contains('noVNC_disconnected') &&
+          !['noVNC_connected', 'noVNC_connecting', 'noVNC_reconnecting'].some(name => classes.contains(name));
+        disconnectedSince = stopped ? disconnectedSince || Date.now() : 0;
+        // A cold VNC server may reject the first socket before it is ready.
+        // Give the embedded client time for its own reconnect before replacing it.
+        const needsRetry = doc?.URL === terminal.href || (stopped && Date.now() - disconnectedSince >= 9000);
+        if (frame && needsRetry && (r.sharedVnc || !r.superseded)) {
+          if (!nativeHidden && !document.hidden && Date.now() >= nextRetry) {
+            nextRetry = Date.now() + retryDelay;
+            retryDelay = Math.min(retryDelay * 2, 30000);
+            disconnectedSince = 0;
+            frame.src = entry.href;
+            void api.clientLog(id, 'VNC 已断开，重新连接当前桌面');
+          }
+          return;
+        }
+        if (doc?.documentElement.classList.contains('noVNC_connected')) {
+          retryDelay = 2000;
+          nextRetry = 0;
+        }
+        if (!r.mine && (!r.free || r.sharedVnc)) frameRef.current?.blur();
+        if ((r.superseded || (r.sharedVnc && r.free)) && shouldTake?.()) void takeControl();
       } catch {
         /* ignore */
       }
     };
-    poll();
-    const t = window.setInterval(poll, 3000);
+    const markAway = () => {
+      away = true;
+      backgroundRevision++;
+    };
+    const resume = (nativeRestore = false) => {
+      if (!away || (!nativeRestore && !foreground())) return;
+      away = false;
+      const revision = backgroundRevision;
+      void poll(() => revision === backgroundRevision && (nativeRestore || foreground()));
+    };
+    const onBlur = (event: FocusEvent) => {
+      if (!event.isTrusted) return;
+      clearTimeout(blurTimer);
+      // Focus within the VNC iframe still belongs to this window.
+      blurTimer = setTimeout(() => { if (!document.hasFocus()) markAway(); }, 0);
+    };
+    const onFocus = (event: FocusEvent) => { if (event.isTrusted) resume(); };
+    const onVisibility = () => {
+      if (document.hidden) markAway();
+      else resume();
+    };
+    const onNativeVisibility = (event: Event) => {
+      const visible = (event as CustomEvent<{ visible: boolean }>).detail?.visible;
+      if (visible === false) {
+        nativeHidden = true;
+        markAway();
+      } else if (visible === true) {
+        const restoring = nativeHidden;
+        nativeHidden = false;
+        clearTimeout(blurTimer);
+        resume(restoring);
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const native = '__TAURI__' in window;
+    if (native) window.addEventListener('woc-native-visibility', onNativeVisibility);
+    void poll();
+    const t = window.setInterval(() => void poll(), 3000);
     return () => {
       alive = false;
+      controlEvents?.close();
       window.clearInterval(t);
+      clearTimeout(blurTimer);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (native) window.removeEventListener('woc-native-visibility', onNativeVisibility);
+      if (controlRequest.current?.id === id) {
+        controlRequest.current = null;
+        setTakingControl(false);
+      }
     };
-  }, [showVnc, id]);
-
-  useEffect(() => {
-    if (superseded && id) api.clientLog(id, `本页面已被「${superseded.by}」接管，停止显示桌面`);
-  }, [superseded, id]);
+  }, [showVnc, id, takeControl]);
 
   // 续约控制权，节流 2.5s。桌面画面里的真实操作、底部输入条里打字都算（输入条不经过画面，此前不续约，
   // 连着打一会儿字控制权就被别人拿走）。空闲不操作则超时自动释放。
@@ -833,12 +1075,12 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       /* ignore */
     }
   }, [id]);
-  const readOnly = !!superseded || (!!control && !control.free && !control.mine); // 别人在操作 / 已被别处接管：只读
+  const readOnly = sharedVnc ? !control?.mine : !!superseded || (!!control && !control.free && !control.mine);
 
   // 用户在 VNC 内真实操作（鼠标/键盘/滚轮）时续约控制权（同源 iframe 可监听）。
   // 只读用户的操作已被遮罩拦截/失焦，不会误续约。
   useEffect(() => {
-    if (!showVnc || !id || !frameLoaded) return;
+    if (!showVnc || !id || !frameLoaded || readOnly) return;
     const win = frameRef.current?.contentWindow;
     if (!win) return;
     const onInteract = () => void beat();
@@ -855,7 +1097,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
         /* ignore */
       }
     };
-  }, [showVnc, id, frameLoaded, frameGen, beat]);
+  }, [showVnc, id, frameLoaded, frameGen, beat, readOnly]);
 
   // 进入/重连桌面前，按输入模式设 KasmVNC 的 enable_ime（iframe 同源共享 localStorage，加载前设好即生效）。
   //   无感（seamless）：enable_ime=true，启用 noVNC 合成 textarea；中文 keysym 已被容器补丁抑制，
@@ -912,7 +1154,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
 
   // 剪贴板协调（见 installClipboardGuard）：两种输入模式都生效
   useEffect(() => {
-    if (!showVnc || !frameLoaded || !id) return;
+    if (!showVnc || !frameLoaded || !id || readOnly) return;
     const win = frameRef.current?.contentWindow;
     if (!win) return;
     try {
@@ -920,7 +1162,14 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     } catch {
       return;
     }
-  }, [showVnc, frameLoaded, frameGen, id]);
+  }, [showVnc, frameLoaded, frameGen, id, readOnly]);
+
+  useEffect(() => {
+    if (!showVnc || !frameLoaded || !id || readOnly) return;
+    const win = frameRef.current?.contentWindow;
+    if (!win) return;
+    return installAutomaticImageCopy(win, id, setImageCopyStatus);
+  }, [showVnc, frameLoaded, frameGen, id, readOnly]);
 
   // 无感模式：往同源 iframe 装「中文转发 + 有序队列」钩子；切回转发/重连/卸载时自动移除。
   useEffect(() => {
@@ -1008,9 +1257,8 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const recoverFromFatal = async (msg: string) => {
     if (recovering.current || !id) return;
     recovering.current = true;
-    // 被别处接管后连接被断开，旧客户端可能随即报致命错误：这时整页重载会换个新查看者把对方踢掉、两边互踢，
-    // 所以先问一下面板，被接管了就只盖上「在这里继续使用」
-    const sup = await api.controlStatus(id).then((r) => r.superseded, () => null);
+    // Only legacy viewers lose their VNC transport when another device takes control.
+    const sup = await api.controlStatus(id).then(r => r.sharedVnc ? null : r.superseded, () => null);
     if (sup) {
       setSuperseded(sup);
       recovering.current = false;
@@ -1126,23 +1374,51 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showVnc, frameLoaded, frameGen, id]);
 
+  const refreshFiles = useCallback((): Promise<void> => {
+    if (!id) return Promise.resolve();
+    if (fileRequest.current?.id === id && fileRequest.current.path === filePath) return fileRequest.current.promise;
+    setFilesLoading(true);
+    setFilesError('');
+    const promise: Promise<void> = api.listFiles(id, filePath).then(({ files }) => {
+      if (filesInstance.current === id && currentFilePath.current === filePath) setFiles(files);
+    }).catch(() => {
+      if (filesInstance.current === id && currentFilePath.current === filePath) setFilesError('读取文件列表失败，请重试');
+    }).finally(() => {
+      if (filesInstance.current === id && currentFilePath.current === filePath) setFilesLoading(false);
+      if (fileRequest.current?.promise === promise) fileRequest.current = null;
+    });
+    fileRequest.current = { id, path: filePath, promise };
+    return promise;
+  }, [id, filePath]);
+
+  const openFilePath = (path: string) => {
+    currentFilePath.current = path;
+    setFiles([]);
+    setFilesError('');
+    setFilesLoading(true);
+    setFilePath(path);
+  };
+
+  useEffect(() => {
+    if (!showFiles) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (!document.hidden) await refreshFiles();
+      if (!stopped) timer = setTimeout(poll, 2000);
+    };
+    void poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [showFiles, refreshFiles]);
+
   if (!id) {
     nav('/', { replace: true });
     return null;
   }
 
-  const refreshFiles = async () => {
-    try {
-      const { files } = await api.listFiles(id);
-      setFiles(files);
-    } catch {
-      /* ignore */
-    }
-  };
-
   // 逐个上传；上传途中再拖进 / 粘贴 / 选择的文件排进队列，由正在跑的这一轮接着传（此前会另起一轮并发上传）
-  const uploadFiles = async (list: FileList | File[]) => {
-    uploadQueue.current.push(...Array.from(list));
+  const uploadFiles = async (list: FileList | File[], send = false) => {
+    uploadQueue.current.push(...Array.from(list).map((file) => ({ file, send })));
     if (uploadBusy.current || !uploadQueue.current.length) return;
     uploadBusy.current = true;
     setUploading(true);
@@ -1150,14 +1426,14 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     let done = 0;
     try {
       while (uploadQueue.current.length) {
-        const f = uploadQueue.current.shift()!;
+        const { file: f, send } = uploadQueue.current.shift()!;
         const total = done + 1 + uploadQueue.current.length;
         const prefix = total > 1 ? `(${done + 1}/${total}) ` : '';
         setUploadPct(`${prefix}0%`);
         try {
           await api.uploadFile(id, f, (loaded, size) =>
             setUploadPct(loaded < size ? `${prefix}${Math.floor((loaded / size) * 100)}%` : `${prefix}写入中`),
-          );
+          send);
           ok++;
         } catch (e: any) {
           toast(`${f.name}: ${e.message || '上传失败'}`, 'error');
@@ -1170,7 +1446,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       setUploadPct('');
     }
     if (ok) {
-      toast(`已上传 ${ok} 个文件到桌面，应用里可直接取用`, 'ok');
+      toast(`已处理 ${ok} 个文件`, 'ok');
       refreshFiles();
     }
   };
@@ -1179,7 +1455,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     e.preventDefault();
     setDragging(false);
     dragDepth.current = 0;
-    if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+    if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files, true);
   };
 
   const delFile = async (name: string) => {
@@ -1287,18 +1563,6 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     } catch (e: any) { toast(e.message || '重置失败', 'error'); }
   };
 
-  // 同源 iframe：把键盘焦点交给 VNC，帮助宿主机输入法把合成的字送进去
-  const focusFrame = () => {
-    try {
-      frameRef.current?.focus();
-      frameRef.current?.contentWindow?.focus();
-      const ki = frameRef.current?.contentDocument?.getElementById('noVNC_keyboardinput') as HTMLElement | null;
-      ki?.focus();
-    } catch {
-      /* 跨域兜底（正常同源不会到这） */
-    }
-  };
-
   // 桌面加载后给 noVNC 原生控制条注入"实心可见"样式：原生背景近纯黑半透明，叠在深色/黑屏上看不见。
   // 注入后，用 KasmVNC 自带的左侧边缘手柄拉出控制条（音频/剪贴板/键盘/全屏等）时即可见。iframe 同源可直接访问。
   const injectVncStyle = () => {
@@ -1399,28 +1663,29 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   };
 
   // 应用里复制的图片 → 本机：HTTPS 下写进本机剪贴板；局域网 http 下浏览器不给写剪贴板，改为存成图片文件。
-  // ClipboardItem 直接收 Promise，write 在点击的同一轮里发起，不会因等待网络丢掉用户手势而被拒。
   const [copyingImage, setCopyingImage] = useState(false);
-  const copyRemoteImage = () => {
+  const copyRemoteImage = async () => {
     if (!id || copyingImage) return;
     setCopyingImage(true);
-    const image = api.clipboardImage(id);
-    const canWrite = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== 'undefined';
-    const done = canWrite
-      ? navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]).then(() => '已复制到本机剪贴板，可直接粘贴')
-      : image.then((blob) => {
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = `应用图片-${Date.now()}.png`;
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-          return '当前为 http 访问，浏览器不允许写剪贴板，已存为图片文件';
-        });
-    done
-      .then((msg) => toast(msg, 'ok'))
-      // 图片读取失败时 write 也会失败，优先报读取的原因（如「剪贴板里没有图片」）
-      .catch((e: any) => image.then(() => e, (readErr) => readErr).then((err: any) => toast(err?.message || '复制图片失败', 'error')))
-      .finally(() => setCopyingImage(false));
+    try {
+      const canWrite = window.isSecureContext && !!navigator.clipboard?.write && typeof ClipboardItem !== 'undefined';
+      if (canWrite) {
+        await copyImageToLocalClipboard(() => api.clipboardImage(id));
+        toast('图片已复制到本机剪贴板，可以直接粘贴', 'ok');
+      } else {
+        const blob = await api.clipboardImage(id);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `应用图片-${Date.now()}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        toast('当前为 http 访问，浏览器不允许写剪贴板，已存为图片文件', 'ok');
+      }
+    } catch (e: any) {
+      toast(e?.message || '复制图片失败', 'error');
+    } finally {
+      setCopyingImage(false);
+    }
   };
 
   const restartInstance = async () => {
@@ -1439,17 +1704,6 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       setTimeout(() => window.location.reload(), 1200);
     } catch (e: any) {
       toast(e.message || '重启失败', 'error');
-    }
-  };
-
-  const takeControl = async () => {
-    try {
-      const r = await api.controlTake(id);
-      setControl({ free: false, mine: r.mine, holder: r.holder });
-      lastBeat.current = Date.now();
-      focusFrame();
-    } catch (e: any) {
-      toast(e.message || '接管失败', 'error');
     }
   };
 
@@ -1493,11 +1747,23 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
 
   return (
     <div className="ws-page">
+      {imageCopyStatus && <div className="image-copy-progress" role="status" aria-live="polite">
+        {imageCopyStatus.phase === 'reading' ? '正在同步剪贴板…'
+          : imageCopyStatus.phase === 'transferring' ? `正在复制图片${imageCopyStatus.percent === undefined ? '…' : ` ${imageCopyStatus.percent}%`}`
+          : imageCopyStatus.phase === 'writing' ? '正在写入本机剪贴板…'
+          : imageCopyStatus.phase === 'done' ? '图片已复制，可直接粘贴'
+          : imageCopyStatus.message || '复制图片失败'}
+        {(imageCopyStatus.phase === 'reading' || imageCopyStatus.phase === 'transferring' || imageCopyStatus.phase === 'writing') &&
+          <progress max={100} value={imageCopyStatus.phase === 'transferring' ? imageCopyStatus.percent : undefined} aria-label="图片复制进度" />}
+      </div>}
       <header className="ws-head">
         <button className="ws-menu" onClick={onOpenMenu} aria-label="菜单">
           {MenuIcon}
         </button>
-        <span className="ws-title">{title}</span>
+        <span className="ws-title">{WEFLOW_SCREEN ? 'WeFlow' : FILES_SCREEN ? '文件管理器' : title}</span>
+        <QualityToggle />
+        <NotificationToggle />
+        <ThemeToggle />
         {showVnc && (
           // 操作按钮收进可横向滑动的容器：手机宽度放不下时在容器内滑动，而不是整排挤出屏幕
           //（此前 390px 宽时「桌面」「重启」完全在屏幕外点不到，标题也被压成 0 宽）
@@ -1506,10 +1772,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               className={'ws-action' + (showFiles ? ' on' : '')}
               title="文件传输"
               aria-pressed={showFiles}
-              onClick={() => {
-                setShowFiles((v) => !v);
-                if (!showFiles) refreshFiles();
-              }}
+              onClick={() => setShowFiles((v) => !v)}
             >
               <IcFolder />
               <span>{uploading ? `文件 ${uploadPct}` : '文件'}</span>
@@ -1535,7 +1798,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               <IcClipboard />
               <span>剪贴板</span>
             </button>
-            <button
+            {!FILES_SCREEN && <button
               className={'ws-action ws-action-extra' + (soundOn ? ' on' : '')}
               title={soundOn ? '声音已开：已连接实例音频。点击关闭（关闭可减少一条到实例的连接，更稳）' : '声音已关：默认不连音频桥（连接更稳）。点此开启以听到实例声音'}
               aria-pressed={soundOn}
@@ -1543,8 +1806,8 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             >
               {soundOn ? <IcVolume /> : <IcVolumeOff />}
               <span>声音：{soundOn ? '开' : '关'}</span>
-            </button>
-            {soundOn && (
+            </button>}
+            {!FILES_SCREEN && soundOn && (
               <button
                 className={'ws-action ws-action-extra' + (micOn ? ' on' : '')}
                 title={
@@ -1559,7 +1822,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                 <span>麦克风：{micOn ? '开' : '关'}</span>
               </button>
             )}
-            {isAdmin && (
+            {isAdmin && !FILES_SCREEN && (
               <>
                 <button className={'ws-action ws-action-extra' + (showSettings ? ' on' : '')} title="桌面设置（壁纸/字体）" aria-pressed={showSettings} onClick={() => { setShowSettings((v) => !v); if (!showSettings) { refreshBgList(); refreshFontList(); } }}>
                   <IcImage />
@@ -1667,20 +1930,28 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               旧元素被删时 ws 未必干净关闭 → 实例服务端残留半开连接 → 回到该实例再开新 ws 时新旧并存把 Xvnc 卡死
               （刷新都救不了、要重启容器）。无 key 时切实例只改 src，浏览器会“导航”iframe：旧文档 unload 干净关闭旧 ws，
               再加载新实例。重连仍走整页重载（见 setMode / 重新连接 / restartInstance）。 */}
-          {/* 被别处接管后改成空白页：卸掉 noVNC，停掉它的自动重连（同样只改 src、不加 key） */}
           <iframe
             ref={frameRef}
             className="iv-frame"
-            src={superseded ? 'about:blank' : desktopUrl(id)}
+            hidden={showSharedCapture}
+            src={showSharedCapture ? 'about:blank' : desktopUrl(id)}
             title={`${appLabel} · 实例桌面`}
             allow="clipboard-read; clipboard-write; microphone; camera; autoplay"
             onLoad={() => {
-              setFrameLoaded(true);
+              setFrameLoaded(!showSharedCapture);
               setFrameGen((g) => g + 1); // iframe 页内换文档时也要重挂监听（见 frameGen 定义处）
-              if (superseded) return;
-              if (id) api.clientLog(id, 'iframe 已加载（noVNC 页面就绪，开始连 VNC）');
+              if (showSharedCapture) return;
+              if (id) {
+                let path = 'unavailable';
+                let vnc = false;
+                try {
+                  path = frameRef.current?.contentDocument?.location.pathname || 'empty';
+                  vnc = !!frameRef.current?.contentDocument?.getElementById('noVNC_container');
+                } catch { /* Authentication may be cross-origin. */ }
+                void api.clientLog(id, `iframe 已加载 path=${path} vnc=${vnc} viewer=${VIEWER_ID.slice(0, 8)}`);
+              }
               setTimeout(() => {
-                focusFrame(); // 加载完把键盘焦点交给 VNC
+                if (!readOnly) focusFrame();
                 injectVncStyle(); // 让原生控制条在深色背景下可见
                 // 无感输入模式的键盘钩子由单独的 effect（依赖 inputMode/frameLoaded）安装，不在此处；
                 // 转发模式则 enable_ime=false，直接打字走纯 keysym（英文/数字正常），中文用底部输入条。
@@ -1688,7 +1959,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             }}
           />
 
-          {!frameLoaded && !loadStuck && (
+          {!showSharedCapture && !frameLoaded && !loadStuck && (
             <div className="iv-loading">
               <div className="spinner" />
               <div className="iv-loading-text">正在连接桌面…</div>
@@ -1700,7 +1971,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             </div>
           )}
 
-          {!frameLoaded && loadStuck && (
+          {!showSharedCapture && !frameLoaded && loadStuck && (
             <div className="iv-loading">
               <div className="iv-loading-text">桌面无响应</div>
               {/* 子用户无「重启实例」权限（按钮下方已按 isAdmin 隐藏），文案也要跟着变，
@@ -1736,36 +2007,29 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             <div className="iv-drop" onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
               <div className="drop-card">
                 <div className="drop-icon"><IcUpload size={36} /></div>
-                <div className="drop-title">松开上传到桌面</div>
-                <div className="drop-sub">上传后在应用里「+ / 文件」选择即可</div>
+                <div className="drop-title">松开发送到当前聊天</div>
+                <div className="drop-sub">上传完成后自动粘入微信</div>
               </div>
             </div>
           )}
 
-          {superseded && (
-            <div className="iv-lock">
-              <div className="iv-lock-card">
-                <div className="iv-lock-title">已在别处打开</div>
-                <div className="iv-lock-sub">
-                  「{superseded.by}」打开了这个实例。为保证桌面稳定，同一实例同一时间只在一处显示。
-                </div>
-                <button
-                  className="btn btn-primary iv-notice-btn"
-                  onClick={() => window.location.reload()}
-                  title="整页重载、在这里重新连接（另一处会被切到这个提示）"
-                >
-                  在这里继续使用
-                </button>
+          {showSharedCapture && <SharedDesktop key={id} id={id} controller={superseded.by} takeControl={takeControl} takingControl={takingControl} />}
+
+          {sharedVnc && readOnly && frameLoaded && (
+            <div className="iv-native-spectator">
+              <button className="iv-shared-surface" type="button" aria-label="操作共享桌面" onClick={takeControl} disabled={takingControl} />
+              <div className="iv-shared-controls" role="status" title={superseded?.by}>
+                {takingControl ? '正在切换控制权…' : '观看中 · 点击画面操作'}
               </div>
             </div>
           )}
 
-          {!superseded && control && !control.free && !control.mine && (
+          {!sharedVnc && !superseded && control && !control.free && !control.mine && (
             <div className="iv-lock">
               <div className="iv-lock-card">
                 <div className="iv-lock-title">「{control.holder}」正在操作</div>
                 <div className="iv-lock-sub">为避免多端互相干扰，你当前为只读模式。</div>
-                <button className="btn btn-primary iv-notice-btn" onClick={takeControl}>
+                <button className="btn btn-primary iv-notice-btn" onClick={takeControl} disabled={takingControl}>
                   申请控制
                 </button>
               </div>
@@ -1794,25 +2058,40 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                 <IcUpload size={18} />
                 {uploading ? `上传中 ${uploadPct}` : '选择文件上传'}
               </button>
-              <div className="files-hint">也可直接把文件拖进来。下方为桌面（~/Desktop）里的文件，应用收到的文件另存到桌面即可在此下载。</div>
+              <div className="files-hint">{FILES_SCREEN ? '把本机文件拖入文件管理器，上传后会放入当前目录。' : '把文件拖进桌面即可发到当前聊天。微信已经下载的文件会直接出现在下方。'}</div>
+              {filePath && <div className="files-folder-path">
+                <button className="btn-text" onClick={() => openFilePath(filePath.split('/').slice(0, -1).join('/'))}>返回上级</button>
+                <span title={filePath}>桌面 / {filePath}</span>
+              </div>}
               <div className="files-list">
-                {files.length === 0 && (
-                  <div className="muted small" style={{ padding: '10px 2px' }}>
-                    暂无文件
+                {filesError && <div role="alert" className="small" style={{ padding: '10px 2px' }}>
+                  {filesError} <button className="btn-text" onClick={() => void refreshFiles()}>重试</button>
+                </div>}
+                {files.length === 0 && !filesError && (
+                  <div role="status" className="muted small" style={{ padding: '10px 2px' }}>
+                    {filesLoading ? '正在读取文件…' : '暂无文件'}
                   </div>
                 )}
                 {files.map((f) => (
-                  <div key={f.name} className="files-item">
-                    <a className="files-dl" href={api.downloadFileUrl(id, f.name)} download={f.name} title="下载">
+                  <div key={`${f.source || 'desktop'}:${f.path || f.name}`} className="files-item">
+                    {f.kind === 'directory' ? <>
+                      <button className="files-dl files-folder" onClick={() => openFilePath(f.path || f.name)} aria-label={`打开文件夹 ${f.name}`}>
+                        <span className="files-name">📁 {f.name}</span><span className="files-size">打开 ›</span>
+                      </button>
+                      <a className="files-del files-folder-download" href={api.downloadDesktopUrl(id, f.path || f.name, true)} download={`${f.name}.zip`} title="下载文件夹" aria-label={`下载文件夹 ${f.name}`}><IcDownload size={16} /></a>
+                    </> : <a className="files-dl" href={f.source === 'wechat' ? api.downloadFileUrl(id, f.name, f.path) : filePath ? api.downloadDesktopUrl(id, f.path || `${filePath}/${f.name}`) : api.downloadFileUrl(id, f.name)} download={f.name} title="下载">
                       <span className="files-name">{f.name}</span>
                       <span className="files-size">
+                        {f.source === 'wechat' ? '微信收到 · ' : ''}
                         {humanSize(f.size)}
                         <IcDownload size={14} />
                       </span>
-                    </a>
-                    <button className="files-del" title="删除" aria-label={`删除 ${f.name}`} onClick={() => delFile(f.name)}>
-                      <IcClose size={16} />
-                    </button>
+                    </a>}
+                    {f.kind !== 'directory' && f.source !== 'wechat' && !filePath && (
+                      <button className="files-del" title="删除" aria-label={`删除 ${f.name}`} onClick={() => delFile(f.name)}>
+                        <IcClose size={16} />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1822,7 +2101,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
           {showClip && (
             <div className="iv-files">
               <div className="files-head">
-                <span>文本剪贴板</span>
+                <span>剪贴板</span>
                 <button className="btn-text" onClick={() => setShowClip(false)}>
                   关闭
                 </button>
@@ -1840,8 +2119,8 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               <button className="btn-text" style={{ alignSelf: 'flex-start', marginTop: 6 }} onClick={pullClipboardFromRemote}>
                 读取容器剪贴板到此框
               </button>
-              <button className="btn-text" style={{ alignSelf: 'flex-start' }} disabled={copyingImage} onClick={copyRemoteImage}>
-                {copyingImage ? '正在读取图片…' : '复制应用里的图片到本机'}
+              <button className="btn-text" style={{ alignSelf: 'flex-start', marginTop: 6 }} disabled={copyingImage} onClick={copyRemoteImage}>
+                {copyingImage ? '正在复制图片…' : '复制图片到本机'}
               </button>
               <div className="files-hint">
                 局域网 http 访问时浏览器会禁用系统级剪贴板同步，故用此框中转：文本→容器剪贴板，再在应用里 Ctrl+V。
@@ -1959,7 +2238,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   }}
                   placeholder={
                     superseded
-                      ? '这个实例已在别处打开；要在这里用，请点桌面上的「在这里继续使用」'
+                      ? '正在观看，点击桌面画面即可操作'
                       : readOnly
                       ? `「${control?.holder}」正在操作，你当前为只读；要操作请点桌面上的「申请控制」`
                       : narrow

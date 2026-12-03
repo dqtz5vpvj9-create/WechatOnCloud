@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+binary=/usr/local/libexec/woc-kasm/Xvnc
+display=${1:-}
+case "$display" in
+  :1|:2|:3) ;;
+  *) exec "$binary" "$@" ;;
+esac
+passwd="/config/.woc-kasm-shared/${display#:}.passwd"
+if [[ ! -f "$passwd" ]]; then
+  exec "$binary" "$@"
+fi
+
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -disableBasicAuth|-NeverShared) shift ;;
+    -interface) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+exec "$binary" "${args[@]}" -interface 0.0.0.0 -AlwaysShared -KasmPasswordFile "$passwd"

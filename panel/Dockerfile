@@ -15,6 +15,7 @@ ENV NODE_ENV=production
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev
 COPY server/ ./
+RUN ./node_modules/.bin/esbuild src/*.ts --platform=node --format=esm --target=node22 --outdir=src
 COPY --from=web /web/dist ./web-dist
 
 # 构建版本号：CI 用 git tag 注入（vX.Y.Z），本地构建默认 dev。烤进镜像 → 面板运行时显示真实版本并据此检测更新。
@@ -24,4 +25,4 @@ ENV WOC_VERSION=${WOC_VERSION} \
     STATIC_DIR=/app/web-dist \
     PORT=8080
 EXPOSE 8080
-CMD ["npm", "run", "start"]
+CMD ["node", "src/index.js"]

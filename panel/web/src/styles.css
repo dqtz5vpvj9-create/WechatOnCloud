@@ -574,6 +574,10 @@ body {
   color: var(--muted);
   line-height: 1.5;
 }
+.files-folder-path { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12px; color: var(--muted); }
+.files-folder-path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-folder { border: 0; background: none; cursor: pointer; text-align: left; width: 100%; }
+.files-folder-download { display: flex; align-items: center; justify-content: center; text-decoration: none; }
 .files-list {
   overflow-y: auto;
   display: flex;
@@ -1494,6 +1498,24 @@ body {
     color 0.15s,
     transform 0.15s;
 }
+.notification-toggle {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 10px;
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+}
+.notification-toggle:hover { color: var(--text); background: rgba(var(--shadow) / 0.06); }
+.notification-toggle:active { transform: scale(0.94); }
+.notification-toggle.on { color: var(--wx-green-dark); background: rgba(var(--green-rgb) / 0.12); }
+.notification-toggle:disabled { opacity: 0.55; cursor: wait; }
 .theme-toggle:hover {
   color: var(--text);
   background: rgba(var(--shadow) / 0.06);
@@ -1519,6 +1541,74 @@ body {
 }
 
 /* —— 内嵌实例视图 —— */
+.desktop-apps {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 16px;
+  background: var(--surface);
+  box-shadow: inset 0 -1px 0 rgba(var(--shadow) / 0.08);
+}
+.desktop-app {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 10px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.desktop-app:hover { background: var(--trough); color: var(--text); }
+.desktop-app.active { background: var(--wx-green, #07c160); color: #fff; }
+.desktop-app:focus-visible, .sb-weflow:focus-visible { outline: 2px solid var(--wx-green, #07c160); outline-offset: 2px; }
+.sb-instance-group { display: flex; flex-direction: column; gap: 2px; }
+.sb-weflow { text-decoration: none; }
+.sb-weflow-icon {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: rgba(7, 193, 96, 0.12);
+  color: var(--wx-green-dark);
+}
+.home-launcher { min-width: 0; }
+.home-launcher .home-card { width: 100%; }
+.desktop-apps--launch {
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px;
+  border-radius: 12px;
+  box-shadow: var(--crease);
+}
+.desktop-apps--launch .desktop-app { flex: 1; color: var(--wx-green-dark); padding: 0 10px; }
+.entry-act .desktop-apps--launch {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.entry-act .desktop-apps--launch .desktop-app {
+  min-height: 34px;
+  border-radius: var(--r-pill, 999px);
+  color: var(--accent);
+  background: var(--accent-tint, var(--trough));
+}
+@media (max-width: 640px) {
+  .entry-act .desktop-apps--launch .desktop-app { min-height: 44px; }
+}
+@media (max-width: 767px) {
+  .desktop-apps { padding: 6px 12px; }
+  .desktop-app { flex: 1; min-height: 44px; }
+}
+
 .iv-stage {
   position: relative;
   flex: 1;
@@ -1730,6 +1820,44 @@ body {
   font-size: 16px;
   font-weight: 700;
 }
+.iv-shared-desktop {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: #141518;
+  color: #fff;
+}
+.iv-shared-desktop img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.iv-shared-surface {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.iv-native-spectator {
+  position: absolute;
+  inset: 0;
+}
+.iv-shared-surface:disabled { cursor: wait; }
+.iv-shared-surface:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.iv-shared-wait,
+.iv-shared-controls { pointer-events: none; }
+.iv-shared-controls {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  padding: 8px 12px;
+  border-radius: var(--r-pill);
+  background: #141518e8;
+  font-size: 13px;
+}
 .iv-lock-sub {
   font-size: 13px;
   color: var(--muted);
@@ -1808,6 +1936,76 @@ body {
 }
 
 /* ── 数据卷管理（管理员）──────────────────────────────────── */
+.migration-modal {
+  width: 620px;
+  max-width: 100%;
+}
+.migration-copy {
+  margin: 0;
+  line-height: 1.6;
+}
+.migration-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+.migration-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 130px;
+  gap: 12px;
+}
+.migration-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.migration-fields .field-label {
+  margin: 0;
+}
+.migration-state,
+.migration-check-result {
+  padding: 12px;
+  background: var(--trough, #edeef1);
+  border-radius: var(--r-small);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.migration-state dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 14px;
+  margin: 10px 0 0;
+}
+.migration-state dt {
+  color: var(--muted);
+}
+.migration-state dd {
+  margin: 0;
+}
+.migration-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.migration-check .btn {
+  flex: none;
+}
+@media (max-width: 520px) {
+  .migration-fields {
+    grid-template-columns: 1fr;
+  }
+  .migration-check {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .migration-modal .modal-actions {
+    flex-wrap: wrap;
+  }
+}
+
 .vol-modal {
   width: 640px;
   max-width: 92vw;
@@ -2973,6 +3171,15 @@ select.input {
   .entry-table.no-av .entry-state {
     padding-left: 16px;
   }
+  .entry.entry-dual {
+    grid-template-areas:
+      'main main'
+      'state act';
+  }
+  .entry-dual .entry-state {
+    align-self: center;
+    padding: 10px 8px 10px 16px;
+  }
   .entry-act {
     grid-area: act;
     padding: 10px 16px 10px 0;
@@ -3390,3 +3597,18 @@ select.input {
     animation-iteration-count: infinite !important;
   }
 }
+.image-copy-progress {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 10000;
+  min-width: 190px;
+  padding: 12px 15px;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  color: var(--text, #222);
+  box-shadow: 0 8px 28px #0002;
+  font-size: 13px;
+}
+.image-copy-progress progress { display: block; width: 100%; height: 6px; margin-top: 8px; accent-color: #07a15a; }

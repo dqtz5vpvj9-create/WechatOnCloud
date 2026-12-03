@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import Cropper from 'react-easy-crop';
 import { api, APP_LABELS, appProfile, fmtUploadSize, provisionProgressText, type PanelUser, type InstanceWithStatus, type VolEntry, type AppType, type VersionInfo } from '../api';
 import { InstanceIcon, ICON_CHOICES } from '../AppIcon';
+import { InstanceMigration } from '../InstanceMigration';
+import { QualityToggle } from '../displayQuality';
 import { useUI, PasswordInput } from '../ui';
 import { useAuth } from '../auth';
 import { IcPlus, IcChevronRight, IcAlert, IcMonitor, IcUsers, IcCheck } from '../icons';
@@ -194,6 +196,7 @@ function AboutSection({ isAdmin }: { isAdmin: boolean }) {
       setInfo(r);
       const rel = /^v?\d+\.\d+\.\d+$/.test(r.current);
       if (r.error) toast('检查失败：' + r.error, 'error');
+      else if (r.trackOnly) toast(`上游最新发布 ${r.latest ?? '未知'}`, 'ok');
       else if (r.hasUpdate) toast(`发现新版本 ${r.latest}`, 'ok');
       else if (!rel) toast(`最新发布 ${r.latest ?? '未知'}（当前为开发版）`, 'ok');
       else toast('已是最新版本', 'ok');
@@ -227,8 +230,8 @@ function AboutSection({ isAdmin }: { isAdmin: boolean }) {
         </div>
         {info?.latest && !info.error && (
           <div className="g-row">
-            <span className="g-label">最新{info.isDev ? '发布' : '版本'}</span>
-            <span className="g-value">{info.hasUpdate || info.isDev ? info.latest : `${info.latest}（已是最新）`}</span>
+            <span className="g-label">{info.trackOnly ? '上游最新发布' : `最新${info.isDev ? '发布' : '版本'}`}</span>
+            <span className="g-value">{info.trackOnly || info.hasUpdate || info.isDev ? info.latest : `${info.latest}（已是最新）`}</span>
           </div>
         )}
         {info?.hasUpdate && isAdmin && (
@@ -253,6 +256,7 @@ function AboutSection({ isAdmin }: { isAdmin: boolean }) {
       {(updateNote || (isAdmin && (outdatedInst > 0 || remoteNewer)) || info?.error || info?.source) && (
         <p className="group-foot">
           {updateNote}
+          {info?.trackOnly && '当前面板为定制构建，上游版本仅供参考。'}
           {isAdmin && (outdatedInst > 0 || remoteNewer) && (
             <>
               {outdatedInst > 0 ? `另有 ${outdatedInst} 个实例的镜像可升级。` : '实例镜像检测到新版本。'}
@@ -284,6 +288,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   const [deleteInst, setDeleteInst] = useState<InstanceWithStatus | null>(null); // 删除实例弹窗
   const [renameInst, setRenameInst] = useState<InstanceWithStatus | null>(null); // 重命名实例弹窗
   const [securityInst, setSecurityInst] = useState<InstanceWithStatus | null>(null); // 安全（内存阈值）弹窗
+  const [migrationInst, setMigrationInst] = useState<InstanceWithStatus | null>(null);
   const [volumeInst, setVolumeInst] = useState<InstanceWithStatus | null>(null); // 数据卷管理弹窗
   const [iconInst, setIconInst] = useState<InstanceWithStatus | null>(null); // 图标编辑弹窗
   const [acting, setActing] = useState<Record<string, string>>({}); // 实例 id → 进行中的动作文案（启动中/升级中…）
@@ -647,6 +652,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
                     onAssign={() => setAssignInst(inst)}
                     onDelete={() => setDeleteInst(inst)}
                     onSecurity={() => setSecurityInst(inst)}
+                    onMigration={() => setMigrationInst(inst)}
                     onVolume={() => setVolumeInst(inst)}
                     onIcon={() => setIconInst(inst)}
                   />
@@ -724,6 +730,8 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
 
         {isAdmin && tab === 'system' && (
           <>
+            <h2 className="section-title">显示画质</h2>
+            <QualityToggle settings />
             {orphanConts.length > 0 && (
               <>
                 <div className="section-row">
@@ -915,6 +923,9 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
       )}
       {volumeInst && (
         <VolumeManager inst={volumeInst} onClose={() => setVolumeInst(null)} onChanged={load} />
+      )}
+      {isAdmin && migrationInst && (
+        <InstanceMigration key={migrationInst.id} inst={migrationInst} onClose={() => setMigrationInst(null)} onChanged={load} />
       )}
       {iconInst && (
         <InstanceIconEditor
@@ -1305,6 +1316,7 @@ function InstanceAdminCard({
   onAssign,
   onDelete,
   onSecurity,
+  onMigration,
   onVolume,
   onIcon,
 }: {
@@ -1323,6 +1335,7 @@ function InstanceAdminCard({
   onAssign: () => void;
   onDelete: () => void;
   onSecurity: () => void;
+  onMigration: () => void;
   onVolume: () => void;
   onIcon: () => void;
 }) {
@@ -1375,6 +1388,9 @@ function InstanceAdminCard({
     { label: '分配账户', onClick: onAssign },
     { label: '图标', title: '内置图标 / 上传图片裁剪', onClick: onIcon },
     { label: '内存安全阈值', title: '内存阈值自愈', onClick: onSecurity },
+    ...((inst.appType ?? 'wechat') === 'wechat'
+      ? [{ label: '聊天记录迁移', title: '配置 TCP 8015 映射并检测当前端口', onClick: onMigration }]
+      : []),
     { label: '数据卷', title: '备份/恢复、上传 PC 微信数据、文件管理', onClick: onVolume },
     { sep: true },
     { label: '删除实例', danger: true, onClick: onDelete },

@@ -1,0 +1,108 @@
+name: desktop-macos
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'desktop/**']
+    paths:
+      - 'desktop/**'
+      - 'panel/web/public/webkit-input.js'
+      - '.github/workflows/desktop-macos.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+          cache-on-failure: true
+      - name: Install desktop dependencies
+        run: |
+          npm ci
+          npm ci --prefix ../panel/web
+      - name: Check formatting and native logic
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          WOC_NATIVE_CLIPBOARD_TEST=1 cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Verify WebKit remote input
+        run: |
+          npx playwright install webkit
+          npx e2e run --config e2e.webkit.config.ts --output .e2e/webkit-ci
+          WOC_PANEL_BROWSERS=webkit npx e2e run --config e2e.panel.config.ts --output .e2e/panel-webkit-ci
+      - name: Upload WebKit input evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunwei-webkit-input-tests
+          path: |
+            desktop/.e2e/webkit-ci/
+            desktop/.e2e/panel-webkit-ci/
+          if-no-files-found: ignore
+      - name: Build universal macOS app and DMG
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npm run build -- --ci --target universal-apple-darwin --bundles app,dmg
+      - name: Verify and package artifacts
+        run: |
+          set -euo pipefail
+          bundle_dir=src-tauri/target/universal-apple-darwin/release/bundle
+          app_path="$bundle_dir/macos/云微.app"
+          lipo "$app_path/Contents/MacOS/yunwei" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict "$app_path"
+          "$app_path/Contents/MacOS/yunwei" > "$RUNNER_TEMP/yunwei-startup.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..8}; do
+            sleep 1
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/yunwei-startup.log"
+              echo '::error::Packaged app exited during startup'
+              exit 1
+            fi
+          done
+          kill "$app_pid"
+          wait "$app_pid" || true
+          trap - EXIT
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" artifacts/yunwei-macos-universal.app.zip
+          for dmg in "$bundle_dir"/dmg/*.dmg; do
+            hdiutil verify "$dmg"
+            cp "$dmg" artifacts/
+          done
+          printf 'Commit: %s\nArchitectures: arm64, x86_64\nMinimum macOS: 12.0\nSigning: ad hoc, not notarized\n' "$GITHUB_SHA" > artifacts/BUILD-INFO.txt
+          cd artifacts
+          shasum -a 256 ./*.dmg ./*.zip > SHA256SUMS.txt
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunwei-macos-universal
+          path: desktop/artifacts/
+          if-no-files-found: error
+          retention-days: 30

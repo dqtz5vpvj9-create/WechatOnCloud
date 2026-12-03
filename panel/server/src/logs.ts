@@ -5,7 +5,7 @@
 // 单文件按大小封顶（超限截掉前半保留最近），并按「一年保留」定期清理过期行。
 // 本模块不依赖 docker，避免与 docker.ts 形成循环依赖（docker.ts/index.ts 反过来引用本模块）。
 
-import { appendFileSync, mkdirSync, statSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, statSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // 与 store.ts 的 accounts.json 同目录。fallback 须与 store.ts 一致。
@@ -23,10 +23,12 @@ function nowIso(): string {
 
 function appendTo(file: string, line: string): void {
   try {
-    mkdirSync(LOG_DIR, { recursive: true });
-    appendFileSync(file, line.endsWith('\n') ? line : line + '\n');
+    mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
+    chmodSync(LOG_DIR, 0o700);
+    appendFileSync(file, line.endsWith('\n') ? line : line + '\n', { mode: 0o600 });
     const sz = statSync(file).size;
-    if (sz > PER_FILE_CAP) writeFileSync(file, readFileSync(file).subarray(sz - Math.floor(PER_FILE_CAP / 2)));
+    if (sz > PER_FILE_CAP) writeFileSync(file, readFileSync(file).subarray(sz - Math.floor(PER_FILE_CAP / 2)), { mode: 0o600 });
+    chmodSync(file, 0o600);
   } catch {
     /* 写日志失败不影响主流程 */
   }
@@ -105,7 +107,7 @@ export function pruneOldLogs(): void {
       const p = `${LOG_DIR}/${f}`;
       try {
         const kept = filterSince(readFileSync(p, 'utf8'), cutoff);
-        if (kept.trim()) writeFileSync(p, kept.endsWith('\n') ? kept : kept + '\n');
+        if (kept.trim()) { writeFileSync(p, kept.endsWith('\n') ? kept : kept + '\n', { mode: 0o600 }); chmodSync(p, 0o600); }
         else rmSync(p, { force: true });
       } catch {
         /* 单文件失败不影响其它 */

@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -27,6 +30,18 @@ export default defineConfig({
         ],
       },
       workbox: {
+        cacheId: 'woc-panel-assets-v2',
+        // Reject HTML fallbacks and truncated responses before installing a worker.
+        manifestTransforms: [async entries => ({
+          manifest: await Promise.all(entries.map(async entry => {
+            if (!entry.url.startsWith('assets/')) return entry;
+            const file = fileURLToPath(new URL('./dist/' + entry.url, import.meta.url));
+            const hash = createHash('sha256').update(await readFile(file)).digest('base64');
+            return { ...entry, integrity: 'sha256-' + hash };
+          })),
+          warnings: [],
+        })],
+        importScripts: ['/push-sw.js'],
         // 桌面反代与 API 不能被 SW 拦截
         navigateFallbackDenylist: [/^\/desktop/, /^\/api/],
         // 新版本立即接管 + 清理旧缓存，避免更新后仍跑旧代码（硬刷新绕不过 SW）

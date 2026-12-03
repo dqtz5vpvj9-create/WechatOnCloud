@@ -5,10 +5,30 @@ import { appendInstanceLog, deleteInstanceLog, appendPanelLog, readInstanceLog, 
 import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import zlib from 'node:zlib';
+import { DESKTOP_FILES_PROGRAM } from './desktop-files.js';
 import { randomBytes } from 'node:crypto';
+import { createConnection } from 'node:net';
 import Docker from 'dockerode';
 import { tarArchive, tarEntry, tarFileStream, tarSingleFile, openTarStream, scanArchive, sniffArchive } from './tar.js';
-import { instanceAppType, getDesktopDark, type Instance } from './store.js';
+import { instanceAppType, getDesktopDark, getDesktopQuality, listInstances, setInstanceMigration, setInstanceMigrationState, type Instance } from './store.js';
+import { historyMediaMounts } from './history-media.js';
+import { receivedFileCommand, receivedFilesCommand } from './received-files.js';
+import {
+  MIGRATION_CONTAINER_PORT,
+  MigrationError,
+  assertMigrationNatNetwork,
+  assertMigrationPortUnreserved,
+  describeMigrationContainer,
+  instanceMigrationConfig,
+  migrationContainerPorts,
+  migrationErrorMessage,
+  migrationMappingMatches,
+  migrationRecoveryImage,
+  parseMigrationConfig,
+  procHasMigrationListener,
+  publishedPortConflicts,
+  type MigrationConfig,
+} from './migration.js';
 import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './crash-diag.js';
 
 // 实例镜像引用。版本耦合（架构守则 R1）：面板与实例镜像同一 release 同步出包、按同版本号
@@ -498,6 +518,8 @@ function envList(inst: Instance): string[] {
   // 老实例无 appType → instanceAppType 回退 wechat；自定义应用额外透传启动命令。
   const appType = instanceAppType(inst);
   env.push(`WOC_APP_TYPE=${appType}`);
+  // 远程桌面页标题使用应用名；微信自身的初始环境由启动包装器另行过滤。
+  if (appType === 'wechat') env.push('TITLE=WeChat');
   if (appType === 'custom' && inst.customLaunch) env.push(`WOC_CUSTOM_LAUNCH=${inst.customLaunch}`);
   // 深色模式：作为新实例启动时的初始明暗下发给 autostart（autostart 据此设 portal color-scheme，
   // 微信等 Chromium 系应用即跟随系统深色）。开关由面板顶栏主题统一控制、持久化在 accounts.json，
@@ -787,6 +809,169 @@ export async function describeInstanceVolume(name: string): Promise<string> {
   }
 }
 
+// ---------- 手机聊天记录迁移端口（#121） ----------
+async function migrationDockerRead<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new MigrationError('读取 Docker 状态超时，请稍后重试', 503)), 3500);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+async function migrationContainerInfo(inst: Instance): Promise<any | null> {
+  try {
+    return await migrationDockerRead(docker.getContainer(inst.containerName).inspect());
+  } catch (e: any) {
+    if (e?.statusCode === 404) return null;
+    throw new MigrationError(`无法读取实例容器状态：${migrationErrorMessage(e)}`, 503);
+  }
+}
+
+// 仅做 Docker/配置的已知占用检查，不能冒充宿主网卡及所有宿主进程的 bind 检查。
+// 最后的地址可用性检查由真正的 Docker start 完成；失败时走下面的回滚路径。
+export async function validateMigrationAvailability(config: MigrationConfig, inst?: Instance): Promise<void> {
+  assertMigrationPortUnreserved(config, listInstances(), inst?.id);
+  if (!config.enabled) return;
+  let containers: Docker.ContainerInfo[];
+  let network: any;
+  try {
+    [containers, network] = await Promise.all([
+      migrationDockerRead(docker.listContainers({ all: true })),
+      migrationDockerRead((async () => {
+        const net = await ensureNetwork();
+        return docker.getNetwork(net || 'bridge').inspect();
+      })()),
+    ]);
+  } catch (e) {
+    throw new MigrationError(`无法校验 Docker 端口和网络：${migrationErrorMessage(e)}`, 503);
+  }
+  assertMigrationNatNetwork(network);
+  for (const container of containers) {
+    if (inst && container.Names?.includes('/' + inst.containerName)) continue;
+    if (container.Ports?.some((port) => publishedPortConflicts(config, port))) {
+      throw new MigrationError('该宿主地址/端口已被另一个 Docker 容器发布，请更换端口', 409);
+    }
+  }
+}
+
+export async function instanceMigrationStatus(inst: Instance) {
+  const info = await migrationContainerInfo(inst);
+  const config = instanceMigrationConfig(inst);
+  return {
+    config,
+    actual: describeMigrationContainer(info, networkName),
+    applying: !!inst.migrationState?.applying,
+    error: inst.migrationState?.error || null,
+    pending: !migrationMappingMatches(config, info) ||
+      (!!info?.State?.Running && !migrationMappingMatches(config, info, true)),
+  };
+}
+
+export async function configureInstanceMigration(inst: Instance, raw: unknown): Promise<{ ok: true; applying: boolean }> {
+  const config = parseMigrationConfig(raw);
+  if (instanceAppType(inst) !== 'wechat') throw new MigrationError('聊天记录迁移仅支持微信实例');
+  if (lifecycleChains.has(inst.id) || inst.migrationState?.applying) {
+    throw new MigrationError('该实例正在重建或应用配置，请完成后再保存', 409);
+  }
+  const [info] = await Promise.all([
+    migrationContainerInfo(inst),
+    validateMigrationAvailability(config, inst),
+  ]);
+  // 上面的 Docker 读取期间可能有另一个请求开始操作；保存与入队之间不再 await。
+  if (lifecycleChains.has(inst.id) || inst.migrationState?.applying) {
+    throw new MigrationError('该实例正在重建或应用配置，请完成后再保存', 409);
+  }
+  const previousConfig = instanceMigrationConfig(inst);
+  const applying = !!info?.State?.Running &&
+    (!migrationMappingMatches(config, info) || !migrationMappingMatches(config, info, true));
+  const imageId = String(info?.Image || '');
+  if (applying && !imageId) throw new MigrationError('无法确定当前实例镜像，未修改配置', 503);
+  setInstanceMigration(inst.id, config, applying
+    ? { applying: true, error: null, previousConfig, imageId }
+    : { applying: false, error: null, imageId: migrationRecoveryImage(info, inst.migrationState) });
+  if (!applying) return { ok: true, applying: false }; // 停止的实例只保存，绝不因保存而启动。
+  void withLifecycle(inst.id, async () => {
+    let originalImage = imageId;
+    try {
+      const current = await migrationContainerInfo(inst);
+      // 外部 Docker 操作若刚停掉实例，也尊重当前停止状态，配置等下一次启动再应用。
+      if (!current?.State?.Running) {
+        setInstanceMigrationState(inst.id, { applying: false, error: null, imageId: String(current?.Image || originalImage) });
+        return;
+      }
+      originalImage = String(current.Image || imageId);
+      setInstanceMigrationState(inst.id, { applying: true, error: null, previousConfig, imageId: originalImage });
+      appendPanelLog('INFO', `实例「${inst.name}」开始应用聊天记录迁移端口配置（沿用原镜像）`);
+      await runInstanceNow(inst, { imageId: originalImage });
+      const after = await migrationContainerInfo(inst);
+      if (!after?.State?.Running || !migrationMappingMatches(config, after, true)) {
+        throw new Error('Docker 启动后的实际端口映射与保存配置不一致');
+      }
+      setInstanceMigrationState(inst.id, { applying: false, error: null, imageId: String(after.Image || originalImage) });
+      appendPanelLog('INFO', `实例「${inst.name}」聊天记录迁移端口配置已生效`);
+    } catch (e) {
+      const failure = migrationErrorMessage(e);
+      let recovery = '已恢复之前配置和原镜像的运行容器';
+      let configRestored = false;
+      try {
+        setInstanceMigration(inst.id, previousConfig, { applying: true, error: null, previousConfig: config, imageId: originalImage });
+        configRestored = true;
+        const current = await migrationContainerInfo(inst);
+        if (!current?.State?.Running || !migrationMappingMatches(previousConfig, current, true) || current.Image !== originalImage) {
+          await runInstanceNow(inst, { imageId: originalImage });
+        }
+        const restored = await migrationContainerInfo(inst);
+        if (!restored?.State?.Running || !migrationMappingMatches(previousConfig, restored, true)) {
+          throw new Error('恢复后的实例或映射未就绪');
+        }
+      } catch (restoreError) {
+        recovery = `${configRestored ? '已恢复之前配置，但容器恢复失败' : '恢复之前配置失败'}：${migrationErrorMessage(restoreError)}；请检查后启动实例`;
+      }
+      const error = migrationErrorMessage(`应用失败：${failure}；${recovery}`);
+      setInstanceMigrationState(inst.id, { applying: false, error, imageId: originalImage });
+      appendPanelLog('ERROR', `实例「${inst.name}」迁移端口${error}`);
+    }
+  }).catch((e) => {
+    // 例如持久化磁盘错误，仍尽量结束轮询并在已有面板日志里报告。
+    const error = migrationErrorMessage(e);
+    try { setInstanceMigrationState(inst.id, { applying: false, error, imageId: inst.migrationState?.imageId || imageId }); } catch { /* 磁盘不可写 */ }
+    appendPanelLog('ERROR', `实例「${inst.name}」迁移配置任务失败：${error}`);
+  });
+  return { ok: true, applying: true };
+}
+
+export async function checkInstanceMigration(inst: Instance): Promise<{ listening: boolean | null; reachable: boolean | null; error: string | null }> {
+  const info = await migrationContainerInfo(inst);
+  const actual = describeMigrationContainer(info, networkName);
+  if (!actual.running || !actual.containerIp) {
+    return { listening: null, reachable: null, error: '实例未运行或没有 IPv4 地址，请先启动并在微信中进入聊天记录迁移页面' };
+  }
+  const reachable = new Promise<boolean>((resolve) => {
+    // 目标只来自该实例的 Docker inspect；不接受客户端提供地址或端口。
+    const socket = createConnection({ host: actual.containerIp!, port: MIGRATION_CONTAINER_PORT });
+    const done = (value: boolean) => { socket.destroy(); resolve(value); };
+    socket.setTimeout(2000, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
+  let listening: boolean | null = null;
+  let error: string | null = null;
+  try {
+    const sockets = await migrationDockerRead(execCapture(inst, ['sh', '-c', 'cat /proc/net/tcp && { test ! -r /proc/net/tcp6 || cat /proc/net/tcp6; }'], 'root'));
+    listening = procHasMigrationListener(sockets);
+  } catch (e) {
+    error = `无法读取实例的监听状态：${migrationErrorMessage(e)}`;
+  }
+  return { listening, reachable: await reachable, error };
+}
+
 // 创建并启动一个微信实例容器。若同名容器已存在则先移除（仅容器，不动卷）。
 // keepImage（稳定性关键）：重启/自愈必须幂等——沿用该实例当前正在跑的镜像重建，
 // 绝不因"本地 :latest 恰好被某次拉取更新过"就悄悄换镜像（那等于一次没人要求的隐式升级；
@@ -797,17 +982,27 @@ export async function describeInstanceVolume(name: string): Promise<string> {
 const lifecycleChains = new Map<string, Promise<unknown>>();
 function withLifecycle<T>(instId: string, fn: () => Promise<T>): Promise<T> {
   const run = (lifecycleChains.get(instId) || Promise.resolve()).then(fn, fn);
-  lifecycleChains.set(instId, run.catch(() => undefined));
+  const tail = run.then(() => undefined, () => undefined);
+  lifecycleChains.set(instId, tail);
+  void tail.then(() => { if (lifecycleChains.get(instId) === tail) lifecycleChains.delete(instId); });
   return run;
 }
 export function runInstance(inst: Instance, opts?: { keepImage?: boolean }): Promise<void> {
   return withLifecycle(inst.id, () => runInstanceNow(inst, opts));
 }
-async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): Promise<void> {
+async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean; imageId?: string }): Promise<void> {
+  const mediaMounts = historyMediaMounts(inst.historyMedia);
+  const migrationConfig = instanceMigrationConfig(inst);
+  const migrationPorts = migrationContainerPorts(migrationConfig);
+  if (migrationConfig.enabled && instanceAppType(inst) !== 'wechat') throw new MigrationError('聊天记录迁移仅支持微信实例');
   const net = await ensureNetwork();
+  if (migrationConfig.enabled) {
+    assertMigrationNatNetwork(await migrationDockerRead(docker.getNetwork(net || 'bridge').inspect()));
+  }
   const existing = docker.getContainer(inst.containerName);
   const info: any = await existing.inspect().catch(() => null);
-  const imageOverride: string | undefined = opts?.keepImage && info?.Image ? String(info.Image) : undefined;
+  const imageOverride: string | undefined = opts?.imageId ||
+    (opts?.keepImage ? migrationRecoveryImage(info, inst.migrationState) : undefined);
   // 容器在用的镜像不一定还在本机：Docker 29 默认的 containerd 镜像存储里，同名 tag 一旦指向新镜像（重新拉取、
   // 本地重建同名镜像），旧镜像当场就没了，用它跑着的容器照常在跑。这时没法沿用它重建，先删后建会把实例删没
   // （实测：自愈删掉旧容器后报 No such image，实例只剩数据卷）。改为原地重启这个容器，同样不换版本。
@@ -820,11 +1015,42 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   // 必须先确保目标镜像在本地、再删旧容器：此前先删后拉，升级时拉不到新镜像（面板刚更新、本地只有旧版本号的镜像、
   // 网络又不通）就会把旧容器删掉却建不出新的，实例直接没了；现在拉取失败时旧容器原样保留。
   if (!imageOverride) await ensureImage(inst.id);
+  else await docker.getImage(imageOverride).inspect(); // 恢复保存的原镜像也须先确认存在，再动当前容器。
+  if (mediaMounts.length) {
+    // Docker's structured bind mounts reject a missing source instead of
+    // creating an empty directory. Check before removing the working instance.
+    const probe = await docker.createContainer({
+      Image: imageOverride || WECHAT_IMAGE,
+      Entrypoint: ['sh', '-c'],
+      Cmd: ['for p in /check/*; do test -d "$p" && test -n "$(find "$p" -mindepth 1 -maxdepth 1 -print -quit)" || exit 1; done'],
+      Labels: { 'woc.helper': 'history-media-check' },
+      HostConfig: {
+        NetworkMode: 'none',
+        Memory: 64 * 1024 * 1024,
+        Mounts: mediaMounts.map((m, i) => ({ ...m, Target: `/check/${i}`, ReadOnly: true })),
+        LogConfig: { Type: 'json-file', Config: { 'max-size': '1m', 'max-file': '1' } },
+      },
+    });
+    try {
+      await probe.start();
+      const result = await probe.wait();
+      if (result.StatusCode !== 0) throw new Error('历史附件存储不可读或为空，请检查原存储盘；当前实例保留');
+    } finally {
+      await probe.remove({ force: true }).catch(() => {});
+    }
+  }
+  if (inst.migration !== undefined && info?.Image) {
+    // 停止实例保存后，下次 start 才重建。若 bind/start 失败删除了容器，后续重试仍有原镜像 ID。
+    setInstanceMigrationState(inst.id, {
+      ...(inst.migrationState || { applying: false, error: null }),
+      imageId: String(info.Image),
+    });
+  }
   if (info) {
     try {
       // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
       await snapshotContainerLog(inst, '容器重建（重启/升级/自愈），保留上一容器最后日志');
-      await stopGracefully(existing);
+      await stopGracefully(existing, inst.id);
       await existing.remove({ force: true });
     } catch {
       /* 已被移走，正常 */
@@ -838,10 +1064,12 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   const dris = ENABLE_GPU ? driDevices() : [];
   const hostConfig: Docker.HostConfig = {
     Binds: [`${inst.volumeName}:/config`],
+    ...(mediaMounts.length ? { Mounts: mediaMounts } : {}),
     NetworkMode: net || undefined,
     SecurityOpt: ['seccomp=unconfined'],
     ShmSize: SHM_SIZE,
     RestartPolicy: { Name: 'unless-stopped' },
+    PortBindings: migrationPorts.portBindings,
     // 日志硬上限：docker 默认 json-file 无大小限制，应用崩溃循环（每 2s 刷错误）会把宿主磁盘
     // 无限吃掉（群晖用户反馈"一下子 1TB 没了"的元凶之一）。每实例封顶 20MB×2。
     LogConfig: { Type: 'json-file', Config: { 'max-size': '20m', 'max-file': '2' } },
@@ -875,7 +1103,7 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
     // 反代靠容器名 name 寻址，与此 hostname 无关。
     Hostname: realisticHostname(inst.id),
     Env: envList(inst),
-    ExposedPorts: { '3000/tcp': {} },
+    ExposedPorts: { '3000/tcp': {}, ...migrationPorts.exposedPorts },
     // 宿主关机、Docker 重启时按这个超时停容器（默认 10 秒）：给实例里的应用留足正常退出的时间，见 STOP_GRACE_SEC
     StopTimeout: STOP_GRACE_SEC,
     HostConfig: hostConfig,
@@ -886,13 +1114,26 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
   } else {
     (createOpts as any).MacAddress = mac;
   }
-  const container = await docker.createContainer(createOpts).catch((e) => {
-    throw provisionError('create', e);
-  });
+  let container: Docker.Container | undefined;
   try {
+    container = await docker.createContainer(createOpts).catch((e) => {
+      throw provisionError('create', e);
+    });
     await container.start().catch((e) => {
       throw provisionError('start', e);
     });
+    const started = migrationConfig.enabled || inst.migration !== undefined ? await container.inspect() : null;
+    if (migrationConfig.enabled && !migrationMappingMatches(migrationConfig, started, true)) {
+      throw new Error('Docker 未实际发布指定的聊天记录迁移端口');
+    }
+    if (inst.migration !== undefined && started?.Image) {
+      // 显式升级成功后更新为实际新镜像，避免恢复记录仍指向上一个版本。
+      setInstanceMigrationState(inst.id, {
+        ...(inst.migrationState || { applying: false, error: null }),
+        imageId: String(started.Image),
+        ...(!inst.migrationState?.applying ? { error: null } : {}),
+      });
+    }
     appendInstanceLog(inst.id, '容器已启动');
     // 容器重建后恢复持久化的字体配置 / xsettingsd
     restoreFontFromVolume(inst).catch(() => {});
@@ -900,9 +1141,16 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
     // 启动失败但容器已被创建出来（Created 状态），不清理的话会成为"幽灵容器"——
     // 它仍占着卷名 woc-data-<id>，让后续删卷报 409。修复 #23 时发现 4 个此类残留。
     try {
-      await container.remove({ force: true });
+      await container?.remove({ force: true });
     } catch {
       /* 容器已被外部移走或正在被清理，忽略 */
+    }
+    if (inst.migration !== undefined && !inst.migrationState?.applying) {
+      setInstanceMigrationState(inst.id, {
+        applying: false,
+        error: `迁移配置对应的容器启动失败：${migrationErrorMessage(e)}；请修正配置后重新启动`,
+        imageId: imageOverride || inst.migrationState?.imageId,
+      });
     }
     throw e;
   }
@@ -912,28 +1160,62 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
 // 起不来（见镜像 woc-xlock.sh；老镜像没有这个启动钩子）。重启会先停掉 Xvnc，删它正在用的锁文件无妨。
 async function restartInPlace(inst: Instance, c: Docker.Container, image: string): Promise<void> {
   appendInstanceLog(inst.id, `原镜像 ${image.replace(/^sha256:/, '').slice(0, 12)} 已不在本机（同名镜像被更新过），改为原地重启容器`);
-  await execCapture(inst, ['sh', '-c', 'rm -f /tmp/.X[0-9]*-lock'], 'root').catch(() => {});
-  await c.restart({ t: 10 });
+  await execCapture(inst, ['sh', '-c', 'rm -f /tmp/.X1-lock /tmp/.X2-lock'], 'root').catch(() => {});
+  await c.restart({ t: STOP_GRACE_SEC });
   appendInstanceLog(inst.id, '容器已原地重启');
 }
 
 // 确保实例容器在运行：缺失则按需创建（不会重建已有卷），停止则启动。
 // 只有容器确实不存在（404）才新建：Docker 一时连不上（socket-proxy 还没起来）时若也当成「不存在」去重建，
 // 重建那一刻网络多半也没探测到，实例会落到默认 bridge、桌面 502。
-export async function ensureRunning(inst: Instance): Promise<void> {
+export function ensureRunning(inst: Instance): Promise<void> {
+  return withLifecycle(inst.id, () => ensureRunningNow(inst));
+}
+
+export function restartInstance(inst: Instance): Promise<void> {
+  return withLifecycle(inst.id, async () => {
+    const container = docker.getContainer(inst.containerName);
+    try {
+      await container.stop({ t: STOP_GRACE_SEC });
+    } catch (error: any) {
+      if (error?.statusCode !== 304 && error?.statusCode !== 404) throw error;
+    }
+    // Use the existing container and its writable layer on ordinary restarts.
+    // ensureRunningNow reconciles explicit changes to published port mappings.
+    await ensureRunningNow(inst);
+  });
+}
+
+async function ensureRunningNow(inst: Instance): Promise<void> {
   const c = docker.getContainer(inst.containerName);
   let info: any;
   try {
     info = await c.inspect();
   } catch (e: any) {
     if (e?.statusCode !== 404) throw e;
-    return runInstance(inst);
+    return runInstanceNow(inst, { keepImage: true });
+  }
+  const config = instanceMigrationConfig(inst);
+  if (config.enabled) {
+    const mode = info.HostConfig?.NetworkMode;
+    const currentNetwork = !mode || mode === 'default'
+      ? Object.keys(info.NetworkSettings?.Networks || {})[0] || 'bridge'
+      : mode;
+    assertMigrationNatNetwork(await migrationDockerRead(docker.getNetwork(currentNetwork).inspect()));
+  }
+  // 停止期间保存的端口不能用 c.start() 应用；须按声明重建，且沿用原镜像。
+  if (!migrationMappingMatches(config, info) ||
+      (info.State?.Running && !migrationMappingMatches(config, info, true))) {
+    return runInstanceNow(inst, { keepImage: true });
   }
   if (info.State?.Running) return;
   try {
     await c.start();
+    if (config.enabled && !migrationMappingMatches(config, await c.inspect(), true)) {
+      throw new Error('Docker 未实际发布指定的聊天记录迁移端口');
+    }
   } catch {
-    await runInstance(inst);
+    await runInstanceNow(inst, { keepImage: true });
   }
 }
 
@@ -1090,40 +1372,51 @@ export async function regenInstanceMachineId(inst: Instance): Promise<void> {
 // 再让 s6 去停 Xvnc（docker/woc-startwm.sh，s6 最多等 S6_SERVICES_GRACETIME=10 秒），实测约 5 秒。
 // 超时（应用卡死不响应）才由 Docker 补 SIGKILL，和以前一样能删掉。超时须比 S6_SERVICES_GRACETIME 长。
 const STOP_GRACE_SEC = 15;
-async function stopGracefully(c: Docker.Container): Promise<void> {
+async function stopGracefully(c: Docker.Container, instId?: string): Promise<void> {
   try {
     await c.stop({ t: STOP_GRACE_SEC } as any);
-  } catch {
-    /* 已停止 / 不存在：照常往下删 */
+  } catch (e: any) {
+    const code = Number(e?.statusCode);
+    if (code !== 304 && code !== 404) {
+      if (instId) appendInstanceLog(instId, `[lifecycle] 优雅停止失败（status=${code || '?'}）：${e?.message || e}`);
+      console.warn(`[docker] stopGracefully failed (status=${code || '?'}): ${e?.message || e}`);
+    }
   }
 }
 
 // 停止实例容器（保留容器与数据卷，可再启动）。
-export async function stopInstance(inst: Instance): Promise<void> {
-  try {
-    await docker.getContainer(inst.containerName).stop({ t: STOP_GRACE_SEC } as any);
-    appendInstanceLog(inst.id, '容器已停止');
-  } catch {
-    /* 已停止或不存在 */
-  }
+export function stopInstance(inst: Instance): Promise<void> {
+  return withLifecycle(inst.id, async () => {
+    try {
+      await docker.getContainer(inst.containerName).stop({ t: STOP_GRACE_SEC } as any);
+      appendInstanceLog(inst.id, '容器已停止');
+    } catch (e: any) {
+      const code = Number(e?.statusCode);
+      if (code !== 304 && code !== 404) {
+        appendInstanceLog(inst.id, `[lifecycle] 停止容器失败（status=${code || '?'}）：${e?.message || e}`);
+      }
+    }
+  });
 }
 
-export async function removeInstance(inst: Instance, purgeVolume: boolean): Promise<void> {
-  try {
-    const c = docker.getContainer(inst.containerName);
-    if (!purgeVolume) await stopGracefully(c); // 数据卷还要留着用：让应用把数据写完再走
-    await c.remove({ force: true });
-  } catch {
-    /* 容器可能已不存在 */
-  }
-  if (purgeVolume) {
+export function removeInstance(inst: Instance, purgeVolume: boolean): Promise<void> {
+  return withLifecycle(inst.id, async () => {
     try {
-      await removeVolumeWithData(inst.volumeName);
+      const c = docker.getContainer(inst.containerName);
+      if (!purgeVolume) await stopGracefully(c, inst.id); // 数据卷还要留着用：让应用把数据写完再走
+      await c.remove({ force: true });
     } catch {
-      /* 卷可能不存在 */
+      /* 容器可能已不存在 */
     }
-    deleteInstanceLog(inst.id); // 彻底删除时一并清掉持久日志
-  }
+    if (purgeVolume) {
+      try {
+        await removeVolumeWithData(inst.volumeName);
+      } catch {
+        /* 卷可能不存在 */
+      }
+      deleteInstanceLog(inst.id); // 彻底删除时一并清掉持久日志
+    }
+  });
 }
 
 // 列出"未被任何容器引用的 woc-data-* 数据卷"。判定改为 docker 真实视角（不再仅看 store），
@@ -1191,10 +1484,15 @@ export async function instanceMemoryMB(inst: Instance): Promise<number> {
     const c = docker.getContainer(inst.containerName);
     const s: any = await c.stats({ stream: false } as any);
     const usage = Number(s?.memory_stats?.usage) || 0;
-    const inactive = Number(
-      s?.memory_stats?.stats?.inactive_file ?? s?.memory_stats?.stats?.total_inactive_file,
+    const st = s?.memory_stats?.stats || {};
+    const fileCache = Number(
+      st.file ?? st.cache ?? (
+        st.active_file !== undefined || st.inactive_file !== undefined
+          ? (Number(st.active_file) || 0) + (Number(st.inactive_file) || 0)
+          : st.total_inactive_file
+      ),
     ) || 0;
-    const bytes = Math.max(0, usage - inactive);
+    const bytes = Math.max(0, usage - fileCache);
     return Math.round(bytes / 1024 / 1024);
   } catch {
     return 0;
@@ -1472,6 +1770,122 @@ async function execCaptureIn(c: any, cmd: string[], user: string): Promise<strin
     });
     stream.on('error', reject);
   });
+}
+
+// WeFlow runs inside the instance and binds its API to loopback. Query it through
+// Docker exec so the instance network stays isolated from the panel network.
+// The token is read inside the instance and never crosses the API boundary.
+export async function weflowApi(inst: Instance, path: string): Promise<any> {
+  if (!/^\/api\/v1\/[a-z-]+(?:\?[A-Za-z0-9_.~!$&'()*+,;=:@%/?-]*)?$/.test(path)) {
+    throw new Error('WeFlow API path is invalid');
+  }
+  const script = [
+    'import json,sys,urllib.request',
+    "cfg=json.load(open('/config/weflow/data/profile/WeFlow-config.json'))",
+    "req=urllib.request.Request('http://127.0.0.1:5031'+sys.argv[1],headers={'Authorization':'Bearer '+cfg['httpApiToken']})",
+    "print(urllib.request.urlopen(req,timeout=8).read().decode('utf-8'))",
+  ].join(';');
+  const raw = await execCapture(inst, ['python3', '-c', script, path]);
+  return JSON.parse(raw);
+}
+
+export async function weflowAvailable(inst: Instance): Promise<boolean> {
+  const out = await execCapture(inst, [
+    'sh',
+    '-c',
+    'if [ -f /config/weflow/data/profile/WeFlow-config.json ]; then printf yes; else printf no; fi',
+  ]);
+  return out.trim() === 'yes';
+}
+
+export async function consumeWeFlowMessagePush(
+  inst: Instance,
+  onEvent: (event: any) => void,
+): Promise<void> {
+  try {
+    await execCapture(inst, ['pkill', '-f', '[w]oc-panel-message-push-listener']);
+  } catch { /* No previous listener is the normal startup case. */ }
+  const script = [
+    'import json,urllib.request',
+    "cfg=json.load(open('/config/weflow/data/profile/WeFlow-config.json'))",
+    "req=urllib.request.Request('http://127.0.0.1:5031/api/v1/push/messages?lastEventId=9007199254740991',headers={'Authorization':'Bearer '+cfg['httpApiToken'],'Accept':'text/event-stream'})",
+    "response=urllib.request.urlopen(req,timeout=60)",
+    "exec(\"for raw in response:\\n line=raw.decode('utf-8','replace').strip()\\n if line.startswith('data:'):\\n  print(line[5:].strip(),flush=True)\\n elif line.startswith(':'):\\n  print('',flush=True)\")",
+  ].join(';');
+  const container = docker.getContainer(inst.containerName);
+  const exec = await execCreate(container, {
+    Cmd: ['python3', '-u', '-c', script, 'woc-panel-message-push-listener'],
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: false,
+    User: 'abc',
+  });
+  const stream = await exec.start({ hijack: true, stdin: false });
+
+  await new Promise<void>((resolve, reject) => {
+    let buffer = '';
+    let stderr = '';
+    const stdout = {
+      write(chunk: Buffer) {
+        buffer += chunk.toString('utf8');
+        for (;;) {
+          const newline = buffer.indexOf('\n');
+          if (newline < 0) break;
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          if (!line) continue;
+          try { onEvent(JSON.parse(line)); } catch { /* Ignore malformed or partial stream events. */ }
+        }
+      },
+    } as any;
+    const errorOutput = { write: (chunk: Buffer) => { stderr += chunk.toString('utf8'); } } as any;
+    docker.modem.demuxStream(stream, stdout, errorOutput);
+    stream.on('end', async () => {
+      try {
+        const info = await exec.inspect();
+        if (info.ExitCode && info.ExitCode !== 0) {
+          reject(new Error((stderr || `WeFlow message stream exited with ${info.ExitCode}`).trim()));
+        } else {
+          resolve();
+        }
+      } catch (error) {
+        reject(error);
+      }
+    });
+    stream.on('error', reject);
+  });
+}
+
+export async function stopWeFlowMessagePush(inst: Instance): Promise<void> {
+  await execCapture(inst, ['pkill', '-f', '[w]oc-panel-message-push-listener']).catch(() => {});
+}
+
+export async function setWeFlowConsumer(
+  inst: Instance, kind: 'notifications' | 'desktop', active: boolean,
+): Promise<void> {
+  const marker = `/tmp/woc-weflow-consumer-${kind}`;
+  const directory = '/config/weflow/data/consumers';
+  const shared = `${directory}/${kind}`;
+  await execCapture(inst, active
+    ? ['sh', '-c', 'mkdir -p "$1" && chmod 700 "$1" && touch "$2" "$3"', 'woc-consumer', directory, marker, shared]
+    : ['rm', '-f', '--', marker, shared]).catch(() => {});
+}
+
+export async function weflowMutedSessions(inst: Instance): Promise<Set<string>> {
+  const script = [
+    'import json',
+    "data=json.load(open('/config/weflow/data/muted-sessions.json'))",
+    "assert data.get('source') in ('wechat-native-v1:group.notify=0;direct.flag&0x200','wechat-native-v2:group.notify=0;direct.flag&0x200;system.brandsessionholder','wechat-native-v3:group.notify=0;direct.flag&0x200;official.verify_flag&0x8'), 'WeFlow notification settings bridge needs updating'",
+    "muted=data.get('muted')",
+    "assert isinstance(muted,list)",
+    "print(json.dumps(muted))",
+  ].join(';');
+  const raw = await execCapture(inst, ['python3', '-c', script]);
+  const muted = JSON.parse(raw);
+  if (!Array.isArray(muted) || muted.some((x) => typeof x !== 'string')) {
+    throw new Error('WeFlow muted session data is invalid');
+  }
+  return new Set([...muted, 'brandsessionholder']);
 }
 
 // 触发下载/安装（detached，立即返回，后台下载）。按实例 appType 分发：app-ctl.sh wechat → 委托回
@@ -2011,31 +2425,94 @@ async function putFileStream(inst: Instance, dir: string, name: string, size: nu
   }
 }
 
-export async function uploadToInstance(inst: Instance, name: string, size: number, body: AsyncIterable<Buffer>): Promise<void> {
-  await putFileStream(inst, TRANSFER_DIR, name, size, body);
+export async function uploadToInstance(inst: Instance, name: string, size: number, body: AsyncIterable<Buffer>, stage?: string): Promise<void> {
+  if (stage && !/^[a-f0-9]{32}$/.test(stage)) throw new Error('上传目标不合法');
+  await putFileStream(inst, stage ? `${TRANSFER_DIR}/.woc-file-in/${stage}` : TRANSFER_DIR, name, size, body);
 }
 
 export interface TransferFile {
   name: string;
   size: number;
   mtime: number; // 秒级 Unix 时间
+  source?: 'desktop' | 'wechat';
+  path?: string;
+  kind?: 'file' | 'directory';
 }
-export async function listInstanceFiles(inst: Instance): Promise<TransferFile[]> {
-  const out = await execCapture(inst, [
-    'sh',
-    '-c',
-    `find ${TRANSFER_DIR} -maxdepth 1 -type f -printf '%f\\t%s\\t%T@\\n' 2>/dev/null`,
-  ]);
+export async function listInstanceFiles(inst: Instance, relative = ''): Promise<TransferFile[]> {
+  const desktopOut = await execCapture(inst, ['python3', '-c', DESKTOP_FILES_PROGRAM, TRANSFER_DIR, 'list', relative]);
   // 按修改时间倒序：最常见的用法是「刚在微信里另存到桌面 → 马上来下载」，最新的应在最上面。
   // （此前是 find 的目录原始顺序，文件一多就得在乱序列表里找。）
-  return out
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [name, size, mtime] = line.split('\t');
-      return { name, size: Number(size) || 0, mtime: Math.round(Number(mtime) || 0) };
-    })
-    .sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
+  const desktop: TransferFile[] = JSON.parse(desktopOut).map((entry: TransferFile) => ({
+    ...entry, source: 'desktop', path: relative ? `${relative}/${entry.name}` : entry.name,
+  }));
+  if (relative) return desktop.sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || b.mtime - a.mtime || a.name.localeCompare(b.name));
+  const receivedOut = await execCapture(inst, receivedFilesCommand());
+  const received = receivedOut.split('\n').filter(Boolean).flatMap((line): TransferFile[] => {
+    const [absPath, size, mtime] = line.split('\t');
+    const marker = '/msg/file/';
+    const at = absPath.indexOf(marker);
+    if (at < 0) return [];
+    const path = absPath.slice(at + marker.length);
+    const parts = path.split('/');
+    if (parts.length !== 2 || !/^\d{4}-\d{2}$/.test(parts[0]) || !safeName(parts[1])) return [];
+    return [{ name: parts[1], size: Number(size) || 0, mtime: Math.round(Number(mtime) || 0), source: 'wechat', path }];
+  });
+  return [...desktop, ...received].sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || b.mtime - a.mtime || a.name.localeCompare(b.name));
+}
+
+export async function downloadDesktopPath(inst: Instance, relative: string, archive: boolean, root = TRANSFER_DIR): Promise<{ size?: number; stream: NodeJS.ReadableStream }> {
+  if (!relative) throw new Error('文件路径不合法');
+  const base = ['python3', '-u', '-c', DESKTOP_FILES_PROGRAM, root];
+  const checked = await execCapture(inst, [...base, archive ? 'list' : 'stat', relative]);
+  const size = archive ? undefined : Number(checked.trim());
+  if (!archive && (!Number.isSafeInteger(size) || size! < 0)) throw new Error('文件大小不合法');
+  const exec = await execCreate(docker.getContainer(inst.containerName), {
+    Cmd: [...base, archive ? 'zip' : 'read', relative], AttachStdout: true, AttachStderr: true, Tty: false, User: 'abc',
+  });
+  const raw = (await exec.start({ hijack: true, stdin: false })) as NodeJS.ReadableStream & { destroy?: () => void };
+  const out = new PassThrough();
+  let buf: Buffer = Buffer.alloc(0), need = 0, type = 0, error = '';
+  raw.on('data', (chunk: Buffer) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    for (;;) {
+      if (!need) { if (buf.length < 8) break; type = buf[0]; need = buf.readUInt32BE(4); buf = buf.subarray(8); continue; }
+      if (!buf.length) break;
+      const part = buf.subarray(0, need); buf = buf.subarray(part.length); need -= part.length;
+      if (type === 2) error += part.toString('utf8').slice(0, 4096);
+      else if (type === 1 && !out.write(part)) { raw.pause(); out.once('drain', () => raw.resume()); }
+    }
+  });
+  raw.on('end', () => { void exec.inspect().then((info: any) => info.ExitCode ? out.destroy(new Error(error || '文件读取失败')) : out.end(), (e: Error) => out.destroy(e)); });
+  raw.on('error', (e) => out.destroy(e as Error));
+  out.on('close', () => raw.destroy?.());
+  return { size, stream: out };
+}
+
+export async function pasteFileInInstance(inst: Instance, name: string, weflow = false, stage?: string): Promise<void> {
+  assertSafeName(name);
+  if (stage && !/^[a-f0-9]{32}$/.test(stage)) throw new Error('上传目标不合法');
+  const path = stage ? `${TRANSFER_DIR}/.woc-file-in/${stage}/${name}` : `${TRANSFER_DIR}/${name}`;
+  await withClipLock(screenKey(inst, weflow), async () => {
+    if (cancelClipRestore(screenKey(inst, weflow))) await restoreClipboard(inst, weflow);
+    const cmd = [
+      ...screenPrelude(weflow, inst),
+      CLIP_DISCARD,
+      'uri=$(python3 -c "import pathlib,sys; print(pathlib.Path(sys.argv[1]).as_uri())" "$1")',
+      KILL_STALE_XCLIP,
+      stage ? 'printf "cut\\n%s\\n" "$uri" | xclip -selection clipboard -t x-special/gnome-copied-files -i >/dev/null 2>&1' : 'printf "%s\\r\\n" "$uri" | xclip -selection clipboard -t text/uri-list -i >/dev/null 2>&1',
+      `n=0; while [ "$n" -lt 25 ]; do tg=$(timeout 1 xclip -o -selection clipboard -t TARGETS 2>/dev/null || true); printf '%s\\n' "$tg" | grep -qxF '${stage ? 'x-special/gnome-copied-files' : 'text/uri-list'}' && break; n=$((n + 1)); sleep 0.025; done`,
+      xdoKey('ctrl+v'),
+    ].join('\n');
+    await execCapture(inst, ['bash', '-c', screenCommand(cmd, weflow, inst), 'woc-file', path]);
+  });
+}
+
+export async function downloadReceivedFile(inst: Instance, path: string): Promise<{ size: number; stream: NodeJS.ReadableStream }> {
+  const [month, name, extra] = String(path || '').split('/');
+  if (extra !== undefined || !/^\d{4}-\d{2}$/.test(month) || !safeName(name)) throw new Error('文件路径不合法');
+  const found = (await execCapture(inst, receivedFileCommand(month, name), 'root')).trim();
+  if (!found || !found.startsWith('/config/xwechat_files/') || found.includes('\n')) throw new Error('文件不存在或尚未下载完成');
+  return streamRegularFile(inst, found);
 }
 
 export async function deleteInstanceFile(inst: Instance, name: string): Promise<void> {
@@ -2201,11 +2678,17 @@ if [ ! -e "$D/saved.type" ] || [ $(( $(date +%s) - $(stat -c %Y "$D/saved.type")
 else
   touch "$D/saved.type"
 fi`;
+const KILL_STALE_XCLIP = `for p in /proc/[0-9]*; do
+  [ -r "$p/comm" ] && [ "$(cat "$p/comm" 2>/dev/null)" = "xclip" ] || continue
+  if tr '\\0' '\\n' < "$p/environ" 2>/dev/null | grep -qxF "DISPLAY=$DISPLAY"; then
+    kill "\${p#/proc/}" 2>/dev/null || true
+  fi
+done`;
 const CLIP_RESTORE = `D=${CLIP_DIR}
 [ -e "$D/saved.type" ] || exit 0
 ty=$(cat "$D/saved.type")
-cur=$(timeout 1 xclip -o -selection clipboard -t UTF8_STRING 2>/dev/null || true)
-if [ "$ty" != none ] && [ -e "$D/typed.txt" ] && [ "$cur" = "$(cat "$D/typed.txt")" ]; then
+if [ "$ty" != none ] && [ -e "$D/typed.txt" ] && [ -e "$D/saved.data" ] && timeout 1 xclip -o -selection clipboard 2>/dev/null | cmp -s - "$D/typed.txt"; then
+  touch "$D/.internal" 2>/dev/null || true
   xclip -selection clipboard -t "$ty" -i "$D/saved.data" >/dev/null 2>&1
 fi
 rm -f "$D"/saved.* "$D/typed.txt"`;
@@ -2228,38 +2711,42 @@ function cancelClipRestore(id: string): boolean {
 }
 // 打字 / 单键 / 归还这几条每打一个词都要跑，用 sh（实例里是 dash）而不是 bash：脚本全是 POSIX，dash 启动更轻。
 // 开发机上实测差别 ≤1ms，但有用户在自己的机器上测得 bash -c true 73ms、sh -c true 36ms（#155）；行为不变，就用 sh。
-async function restoreClipboard(inst: Instance): Promise<void> {
-  await execCapture(inst, ['sh', '-c', [...X_PRELUDE, CLIP_RESTORE].join('\n')]).catch(() => {});
+const screenDisplay = (inst: Instance, weflow = false) => inst?.id?.endsWith(':files') ? ':3' : weflow ? ':2' : ':1';
+const screenPrelude = (weflow: boolean, inst?: Instance) => inst?.id?.endsWith(':files') ? [...X_PRELUDE, 'export DISPLAY=:3'] : weflow ? [...X_PRELUDE, 'export DISPLAY=:2'] : X_PRELUDE;
+const screenCommand = (cmd: string, weflow: boolean, inst?: Instance) => inst?.id?.endsWith(':files') ? cmd.replaceAll('/tmp/.woc-clip', '/tmp/.woc-clip-files') : weflow ? cmd.replaceAll('/tmp/.woc-clip', '/tmp/.woc-clip-weflow') : cmd;
+const screenKey = (inst: Instance, weflow: boolean) => inst?.id?.endsWith(':files') ? inst.id : weflow ? `${inst.id}:weflow` : inst.id;
+async function restoreClipboard(inst: Instance, weflow = false): Promise<void> {
+  await execCapture(inst, ['sh', '-c', screenCommand([...screenPrelude(weflow, inst), CLIP_RESTORE].join('\n'), weflow, inst)]).catch(() => {});
 }
-function scheduleClipRestore(inst: Instance): void {
-  cancelClipRestore(inst.id);
+function scheduleClipRestore(inst: Instance, weflow = false): void {
+  cancelClipRestore(screenKey(inst, weflow));
   const t = setTimeout(() => {
-    clipTimers.delete(inst.id);
-    void withClipLock(inst.id, () => restoreClipboard(inst));
+    clipTimers.delete(screenKey(inst, weflow));
+    void withClipLock(screenKey(inst, weflow), () => restoreClipboard(inst, weflow));
   }, CLIP_RESTORE_MS);
   t.unref?.();
-  clipTimers.set(inst.id, t);
+  clipTimers.set(screenKey(inst, weflow), t);
 }
 
 // 通过 xdotool 在实例容器内输入文字（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
 // 用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
-export async function typeInInstance(inst: Instance, text: string): Promise<void> {
+export async function typeInInstance(inst: Instance, text: string, weflow = false): Promise<void> {
   const b64 = Buffer.from(text, 'utf8').toString('base64');
   const cmd = [
-    ...X_PRELUDE,
+    ...screenPrelude(weflow, inst),
     CLIP_SAVE,
     `echo '${b64}' | base64 -d > ${CLIP_DIR}/typed.txt`,
-    // xclip -i 会 daemon 化常驻持有剪贴板选区，并继承 exec 的 stdout/stderr；不重定向的话 docker exec
-    // 要等这俩 fd 关闭，实测每次卡 ~2s。重定向到 /dev/null 后台后，整条链路从 ~2.1s 降到 ~0.08s。
+    `touch ${CLIP_DIR}/.internal 2>/dev/null || true`,
     `xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
+    `n=0; while [ "$n" -lt 20 ]; do timeout 1 xclip -o -selection clipboard 2>/dev/null | cmp -s - ${CLIP_DIR}/typed.txt && break; n=$((n + 1)); sleep 0.02; done`,
     xdoKey('ctrl+v'),
   ].join('\n');
-  await withClipLock(inst.id, async () => {
-    cancelClipRestore(inst.id);
+  await withClipLock(screenKey(inst, weflow), async () => {
+    cancelClipRestore(screenKey(inst, weflow));
     try {
-      await execCapture(inst, ['sh', '-c', cmd]);
+      await execCapture(inst, ['sh', '-c', screenCommand(cmd, weflow, inst)]);
     } finally {
-      scheduleClipRestore(inst);
+      scheduleClipRestore(inst, weflow);
     }
   });
 }
@@ -2267,19 +2754,23 @@ export async function typeInInstance(inst: Instance, text: string): Promise<void
 // 把本机剪贴板里的文字粘进应用：粘贴桥判断本机剪贴板比容器的新时走这里（在别处复制后回来直接 Ctrl+V、
 // 局域网 http 下浏览器不同步剪贴板）。与打字不同，这是用户有意换内容，贴完文字就留在容器剪贴板里。
 // 文字可能很长，经文件传入（单个命令行参数有 128KB 上限）。
-export async function pasteTextInInstance(inst: Instance, text: string): Promise<void> {
+export async function pasteTextInInstance(inst: Instance, text: string, weflow = false): Promise<void> {
+  const payload = Buffer.from(text, 'utf8');
+  if (payload.length > 900_000) throw new Error('粘贴文本超过 900 KB，请分段粘贴或改用「文件」发送');
   const name = `woc-paste-${Date.now()}.txt`;
-  await withClipLock(inst.id, async () => {
-    cancelClipRestore(inst.id);
-    await docker.getContainer(inst.containerName).putArchive(tarSingleFile(name, Buffer.from(text, 'utf8')), { path: '/tmp' });
+  await withClipLock(screenKey(inst, weflow), async () => {
+    cancelClipRestore(screenKey(inst, weflow));
+    await docker.getContainer(inst.containerName).putArchive(tarSingleFile(name, payload), { path: '/tmp' });
     const cmd = [
-      ...X_PRELUDE,
+      ...screenPrelude(weflow, inst),
       CLIP_DISCARD,
+      KILL_STALE_XCLIP,
       `xclip -selection clipboard -i /tmp/${name} >/dev/null 2>&1`,
+      `n=0; while [ "$n" -lt 25 ]; do timeout 1 xclip -o -selection clipboard 2>/dev/null | cmp -s - /tmp/${name} && break; n=$((n + 1)); sleep 0.025; done`,
       `rm -f /tmp/${name}`,
       xdoKey('ctrl+v'),
     ].join('\n');
-    await execCapture(inst, ['bash', '-c', cmd]);
+    await execCapture(inst, ['bash', '-c', screenCommand(cmd, weflow, inst)]);
   });
 }
 
@@ -2330,21 +2821,22 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
   }
 }
 
-export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
+export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false, weflow = false): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
   const name = `woc-paste-${Date.now()}.${ext}`;
-  await withClipLock(inst.id, async () => {
-    cancelClipRestore(inst.id); // 有意换成这张图，之前打字借用的剪贴板不再归还
+  await withClipLock(screenKey(inst, weflow), async () => {
+    cancelClipRestore(screenKey(inst, weflow)); // 有意换成这张图，之前打字借用的剪贴板不再归还
     await docker.getContainer(inst.containerName).putArchive(tarSingleFile(name, content), { path: '/tmp' });
     const cmd = [
-      ...X_PRELUDE,
+      ...screenPrelude(weflow, inst),
       CLIP_DISCARD,
       "find /tmp -maxdepth 1 -name 'woc-paste-*' -mmin +10 -delete 2>/dev/null || true",
       // 先清掉还活着的 xclip 持有者：正常情况下它们一失去选区就退出，但卡在 INCR 里的（见上，旧版本留下的）永远不退、
       // 各自攥着整张图；这里本来就要换成新内容，清掉没有损失
-      "pkill -f '^xclip .*-i /tmp/' 2>/dev/null || true",
+      // Clean only xclip owners bound to this exact DISPLAY so other screens stay intact.
+      KILL_STALE_XCLIP,
       // 同 typeInInstance：xclip 常驻后台持有选区，必须重定向 fd，否则 docker exec 要等它退出（~2s）
       `xclip -selection clipboard -t ${mime} -i /tmp/${name} >/dev/null 2>&1`,
       // 按 Ctrl+V 之前确认剪贴板读得出这张图：万一仍卡住（别的 X 服务器上限、别的配置），这时按下去应用会跟着卡死，
@@ -2363,27 +2855,198 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
       'done',
       xdoKey('ctrl+v'),
     ].join('\n');
-    await execCapture(inst, ['bash', '-c', cmd]);
+    await execCapture(inst, ['bash', '-c', screenCommand(cmd, weflow, inst)]);
   });
 }
 
-// 反方向：把应用里复制的图片（容器 X 剪贴板里的 image/png）读出来，交给前端写进本机剪贴板 / 存成文件。
-// 只读、不按键。打字借用的剪贴板若还没归还，先归还再读，否则读到的是刚打的字而不是用户复制的图。
-// execCapture 按 utf8 收 stdout，二进制会被破坏，故在容器内 base64 后再传出。
+// PR #162：读取应用复制的图片，绕过 KasmVNC 已禁用的 PNG 同步。
+// 与输入共用各显示会话的锁，避免读取到无感输入临时借用的剪贴板。
 export const CLIPBOARD_IMAGE_MAX = 64 * 1024 * 1024;
-export async function readClipboardImage(inst: Instance): Promise<Buffer> {
-  return withClipLock(inst.id, async () => {
-    if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
+// One XFixes subscriber per open desktop. No clipboard contents are sent on
+// this channel. Its stdin closes with the Docker stream so the helper exits.
+type ClipboardListener = { onLine: (line: string) => void; onEnd: () => void };
+type ClipboardHub = { ready: boolean; ended: boolean; stream: any; listeners: Set<ClipboardListener> };
+const clipboardWatchers = new Map<string, ClipboardHub>();
+export async function watchClipboardChanges(inst: Instance, weflow: boolean, onLine: (line: string) => void, onEnd: () => void): Promise<() => void> {
+  const key = `${inst.containerName}|${screenDisplay(inst, weflow)}`;
+  const listener: ClipboardListener = { onLine, onEnd };
+  let hub = clipboardWatchers.get(key);
+  if (!hub) {
+    const program = readFileSync(new URL('./clipboard_watch.py', import.meta.url), 'utf8');
+    const exec = await docker.getContainer(inst.containerName).exec({
+      Cmd: ['python3', '-u', '-c', program], User: 'abc', Env: [`DISPLAY=${screenDisplay(inst, weflow)}`],
+      AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: false,
+    });
+    const stream = await exec.start({ hijack: true, stdin: true });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    docker.modem.demuxStream(stream, stdout, stderr);
+    stderr.resume();
+    hub = { ready: false, ended: false, stream, listeners: new Set() };
+    clipboardWatchers.set(key, hub);
+    let pending = '';
+    const finish = () => {
+      if (hub!.ended) return;
+      hub!.ended = true;
+      if (clipboardWatchers.get(key) === hub) clipboardWatchers.delete(key);
+      const current = [...hub!.listeners];
+      hub!.listeners.clear();
+      for (const l of current) { try { l.onEnd(); } catch {} }
+    };
+    stdout.on('data', (data: Buffer) => {
+      pending += data.toString('utf8');
+      if (pending.length > 4096) { stream.destroy(); return; }
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop() || '';
+      for (const line of lines) {
+        if (line === 'ready' || line === 'changed' || line === 'keepalive') {
+          if (line === 'ready') hub!.ready = true;
+          for (const l of [...hub!.listeners]) { try { l.onLine(line); } catch {} }
+        }
+      }
+    });
+    stream.on('error', finish);
+    stream.on('close', finish);
+    stream.on('end', finish);
+  }
+  hub.listeners.add(listener);
+  if (hub.ready) {
+    queueMicrotask(() => { if (hub!.listeners.has(listener)) listener.onLine('ready'); });
+  }
+  return () => {
+    hub!.listeners.delete(listener);
+    if (hub!.listeners.size === 0 && !hub!.ended) {
+      hub!.ended = true;
+      if (clipboardWatchers.get(key) === hub) clipboardWatchers.delete(key);
+      hub!.stream.destroy();
+    }
+  };
+}
+
+export async function watchFileDrag(inst: Instance, onLine: (line: string) => void, onEnd: () => void): Promise<() => void> {
+  const program = readFileSync(new URL('./file_drag_watch.py', import.meta.url), 'utf8');
+  const exec = await docker.getContainer(inst.containerName).exec({
+    Cmd: ['python3', '-u', '-c', program], User: 'abc', Env: ['DISPLAY=:3'],
+    AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: false,
+  });
+  const stream = await exec.start({ hijack: true, stdin: true });
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  docker.modem.demuxStream(stream, stdout, stderr);
+  stderr.resume();
+  let pending = '';
+  stdout.on('data', (data: Buffer) => {
+    pending += data.toString('utf8');
+    if (pending.length > 65536) { stream.destroy(); return; }
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() || '';
+    for (const line of lines) {
+      try { const event = JSON.parse(line); if (['files', 'end', 'ready', 'keepalive'].includes(event.type)) onLine(line); } catch { /* ignore malformed events */ }
+    }
+  });
+  stream.on('error', () => {});
+  stream.on('close', onEnd);
+  stream.on('end', onEnd);
+  return () => stream.destroy();
+}
+
+export async function releaseFileDrag(inst: Instance): Promise<void> {
+  // Cancel X11's drag before releasing the remote button: dropping at the
+  // edge could otherwise move the source into a folder under the cursor.
+  await execCapture(inst, ['sh', '-c', 'DISPLAY=:3 xdotool key Escape mouseup 1']);
+}
+
+// Keep one capture per display. The wrapper stops ffmpeg when the panel's
+// Docker exec stream closes, including when the panel process shuts down.
+export async function captureSharedDesktop(inst: Instance, display: ':1' | ':2' | ':3',
+  onFrame: (frame: Buffer) => void, onEnd: () => void): Promise<() => void> {
+  const wrapper = [
+    'import ctypes as c, os, select, subprocess, sys',
+    'x11 = c.CDLL("libX11.so.6")',
+    'x11.XOpenDisplay.argtypes = [c.c_char_p]',
+    'x11.XOpenDisplay.restype = c.c_void_p',
+    'x11.XDefaultRootWindow.argtypes = [c.c_void_p]',
+    'x11.XDefaultRootWindow.restype = c.c_ulong',
+    'x11.XGetGeometry.argtypes = [c.c_void_p, c.c_ulong, c.POINTER(c.c_ulong),',
+    '  c.POINTER(c.c_int), c.POINTER(c.c_int)] + [c.POINTER(c.c_uint)] * 4',
+    'connection = x11.XOpenDisplay(sys.argv[1].encode())',
+    'if not connection: sys.exit(1)',
+    'root = x11.XDefaultRootWindow(connection)',
+    'def size():',
+    '  window, x, y = c.c_ulong(), c.c_int(), c.c_int()',
+    '  width, height, border, depth = (c.c_uint() for _ in range(4))',
+    '  if not x11.XGetGeometry(connection, root, c.byref(window), c.byref(x), c.byref(y),',
+    '      c.byref(width), c.byref(height), c.byref(border), c.byref(depth)): sys.exit(1)',
+    '  return (width.value, height.value)',
+    'initial_size = size()',
+    'command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "x11grab",',
+    '  "-framerate", "6", "-i", sys.argv[1], "-an", "-filter_threads", "1",',
+    '  "-vf", "scale=min(1280\\,iw):-2", "-c:v", "mjpeg", "-q:v", "5", "-threads", "1", "-f", "image2pipe", "pipe:1"]',
+    'process = subprocess.Popen(command, stdin=subprocess.DEVNULL)',
+    'try:',
+    '  while process.poll() is None:',
+    '    if select.select([0], [], [], 1)[0] and not os.read(0, 4096): break',
+    '    if size() != initial_size: break',
+    'finally:',
+    '  if process.poll() is None: process.kill()',
+    '  process.wait()',
+  ].join('\n');
+  const exec = await docker.getContainer(inst.containerName).exec({
+    Cmd: ['python3', '-u', '-c', wrapper, display], User: 'abc',
+    AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: false,
+  });
+  const stream = await exec.start({ hijack: true, stdin: true });
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  docker.modem.demuxStream(stream, stdout, stderr);
+  stderr.resume();
+  const endMarker = Buffer.from([0xff, 0xd9]);
+  let pending = Buffer.alloc(0);
+  let ended = false;
+  function finish() {
+    if (ended) return;
+    ended = true;
+    onEnd();
+  }
+  stdout.on('data', (chunk: Buffer) => {
+    pending = Buffer.concat([pending, chunk]);
+    if (pending.length > 4 * 1024 * 1024) { stream.destroy(); return; }
+    let end: number;
+    while ((end = pending.indexOf(endMarker)) !== -1) {
+      const frame = pending.subarray(0, end + 2);
+      pending = pending.subarray(end + 2);
+      if (frame[0] === 0xff && frame[1] === 0xd8) onFrame(frame);
+    }
+  });
+  stream.on('error', finish);
+  stream.on('end', finish);
+  stream.on('close', finish);
+  return () => stream.destroy();
+}
+export async function readClipboardImage(inst: Instance, weflow = false): Promise<Buffer> {
+  return withClipLock(screenKey(inst, weflow), async () => {
+    if (cancelClipRestore(screenKey(inst, weflow))) await restoreClipboard(inst, weflow);
     const cmd = [
-      ...X_PRELUDE,
-      'timeout 1 xclip -o -selection clipboard -t TARGETS 2>/dev/null | grep -qxF image/png || { echo "应用剪贴板里没有图片：请先在应用里右键图片「复制」" >&2; exit 3; }',
-      `timeout 5 xclip -o -selection clipboard -t image/png 2>/dev/null | head -c ${CLIPBOARD_IMAGE_MAX + 1} | base64 -w0`,
+      ...screenPrelude(weflow, inst),
+      'targets=$(timeout 2 xclip -o -selection clipboard -t TARGETS 2>/dev/null) || { echo "读取应用剪贴板失败，请在应用里重新复制图片后重试" >&2; exit 1; }',
+      'printf "%s\\n" "$targets" | grep -qxF image/png || { echo "剪贴板里没有图片，请先在应用里复制图片" >&2; exit 3; }',
+      // execCapture 按 UTF-8 收取 stdout；先 base64 保证二进制完整，并限制输出大小。
+      'set +e',
+      `timeout 45 xclip -o -selection clipboard -t image/png 2>/dev/null | head -c ${CLIPBOARD_IMAGE_MAX + 1} | base64 -w0`,
+      'rc=("${PIPESTATUS[@]}")',
+      // head 达到上限会让 xclip 收到 SIGPIPE(141)，大小错误由解码后的长度判断。
+      'if { [ "${rc[0]}" -ne 0 ] && [ "${rc[0]}" -ne 141 ]; } || [ "${rc[1]}" -ne 0 ] || [ "${rc[2]}" -ne 0 ]; then',
+      '  echo "读取剪贴板图片失败或超时，请重新复制图片后重试" >&2; exit 1',
+      'fi',
     ].join('\n');
-    const content = Buffer.from((await execCapture(inst, ['bash', '-c', cmd])).trim(), 'base64');
-    if (content.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
-    const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    if (content.length < 8 || !content.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
-    return content;
+    const png = Buffer.from((await execCapture(inst, ['bash', '-c', cmd])).trim(), 'base64');
+    if (png.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB，无法复制');
+    const signature = Buffer.from('89504e470d0a1a0a', 'hex');
+    const end = Buffer.from('0000000049454e44ae426082', 'hex');
+    if (png.length < 45 || !png.subarray(0, 8).equals(signature) || !png.subarray(-12).equals(end)) {
+      throw new Error('剪贴板图片不完整或格式无效，请重新复制图片后重试');
+    }
+    return png;
   });
 }
 
@@ -2391,7 +3054,7 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
 // 用于「无感输入」模式：中文经 xclip 转发期间，把被截下的回车/退格按序送出，保证顺序、避免抢跑。
 // key 为 xdotool keysym 名，可带至多 3 个修饰键前缀（如 ctrl+v、ctrl+shift+Tab）；
 // 只允许字母 / 下划线 / 固定修饰键名与 "+"，杜绝 shell 注入。
-export async function keyInInstance(inst: Instance, key: string): Promise<void> {
+export async function keyInInstance(inst: Instance, key: string, weflow = false): Promise<void> {
   if (!/^(?:(?:ctrl|shift|alt|super)\+){0,3}[A-Za-z_]{1,20}$/.test(key)) throw new Error('按键名不合法');
   const cmd = [
     'set -e',
@@ -2399,16 +3062,17 @@ export async function keyInInstance(inst: Instance, key: string): Promise<void> 
     'if [ -z "$display" ]; then for x in /tmp/.X11-unix/X*; do [ -e "$x" ] || continue; display=":${x##*X}"; break; done; fi',
     'export DISPLAY="${display:-:1}"',
     'command -v xdotool >/dev/null 2>&1 || { echo "xdotool not installed in instance image" >&2; exit 127; }',
+    `export DISPLAY=${screenDisplay(inst, weflow)}`,
     xdoKey(key),
   ].join('\n');
   if (!/^ctrl\+v$/i.test(key)) {
-    await execCapture(inst, ['sh', '-c', cmd]);
+    await execCapture(inst, ['sh', '-c', screenCommand(cmd, weflow, inst)]);
     return;
   }
   // 粘贴：打字借用的剪贴板若还没归还，先归还再按，免得贴出刚打的字
-  await withClipLock(inst.id, async () => {
-    if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
-    await execCapture(inst, ['sh', '-c', cmd]);
+  await withClipLock(screenKey(inst, weflow), async () => {
+    if (cancelClipRestore(screenKey(inst, weflow))) await restoreClipboard(inst, weflow);
+    await execCapture(inst, ['sh', '-c', screenCommand(cmd, weflow, inst)]);
   });
 }
 
@@ -2967,7 +3631,7 @@ async function applyXsettingsFont(inst: Instance, family: string): Promise<void>
     'Xft/Hinting 1',
     'Xft/HintStyle "hintslight"',
     'Xft/RGBA "rgb"',
-    'Xft/DPI 98304',
+    `Xft/DPI ${getDesktopQuality() === 'hd' ? 196608 : 98304}`,
     `Gtk/FontName "${family} 10"`,
   ];
   await execCapture(inst, ['sh', '-c', `printf '%s\\n' ${lines.map(l => `'${l}'`).join(' ')} > ${conf}`]);
@@ -2992,10 +3656,24 @@ export async function getFontFamily(inst: Instance, fontFile: string): Promise<s
 
 // 容器重建后从挂载卷恢复字体配置 & xsettingsd（不依赖 autostart 镜像版本）
 async function restoreFontFromVolume(inst: Instance): Promise<void> {
+  await applyDisplayQuality(inst, getDesktopQuality(), false).catch(() => {});
   await execCapture(inst, ['bash', '-c', 'if [ -f /config/.woc-fc-local.conf ]; then cp /config/.woc-fc-local.conf /etc/fonts/local.conf && fc-cache -f; fi'], 'root').catch(() => {});
   const famOut = await execCapture(inst, ['sh', '-c', 'cat /config/.woc-font-family 2>/dev/null || true']).catch(() => '');
   const family = famOut.trim();
   if (family) applyXsettingsFont(inst, family).catch(() => {});
+}
+
+export async function applyDisplayQuality(inst: Instance, quality: 'standard' | 'hd', restart: boolean | 'reconcile' = true): Promise<void> {
+  if (instanceAppType(inst) !== 'wechat' || await instanceRuntime(inst) !== 'running') return;
+  const script = readFileSync(new URL('./display-quality.py', import.meta.url), 'utf8');
+  await execCapture(inst, ['python3', '-c', script, quality, restart === 'reconcile' ? '2' : restart ? '1' : '0'], 'root');
+  const dpi = quality === 'hd' ? 192 : 96;
+  const fileInst = { ...inst, id: `${inst.id}:files`, containerName: `woc-files-${inst.id}` };
+  await execCapture(fileInst, [
+    'sh',
+    '-c',
+    `if [ -S /tmp/.X11-unix/X3 ]; then printf 'Xft.dpi: ${dpi}\n' | DISPLAY=:3 xrdb -merge >/dev/null 2>&1 || true; pkill -HUP -x xsettingsd >/dev/null 2>&1 || true; fi`,
+  ], 'abc').catch(() => {});
 }
 
 // 实例容器名（供反代构造 target）。
