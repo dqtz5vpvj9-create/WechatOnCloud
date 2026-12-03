@@ -142,6 +142,11 @@ import {
   isRequestHostAllowed,
   isLoopbackHost,
 } from './host-guard.js';
+import {
+  buildTrustedProxyList,
+  isHttpsFromRequest,
+  resolveClientIpWithTrusted,
+} from './proxyTrust.js';
 import { CURRENT_VERSION, UPDATE_TRACK_ONLY, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
@@ -238,7 +243,7 @@ function requireAuth(req: FastifyRequest, reply: FastifyReply): User | null {
     s.slid = false;
     reply.setCookie(COOKIE, token!, {
       httpOnly: true,
-      secure: isHttpsRequest(req),
+      secure: isHttpsRequestSync(req),
       sameSite: 'lax',
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
@@ -292,48 +297,28 @@ const EXTRA_TRUSTED_PROXIES = (process.env.WOC_TRUSTED_PROXIES || '')
   .split(/[\s,]+/)
   .map((x) => x.trim())
   .filter(Boolean);
+const STATIC_TRUSTED_PROXIES = buildTrustedProxyList(EXTRA_TRUSTED_PROXIES);
 let trustedCache: { list: BlockList; at: number } | null = null;
 async function trustedProxies(): Promise<BlockList> {
   if (trustedCache && Date.now() - trustedCache.at < 60_000) return trustedCache.list; // 网络会增减，一分钟刷新一次
-  const list = new BlockList();
-  for (const entry of [...(await dockerProxySubnets().catch(() => [] as string[])), ...EXTRA_TRUSTED_PROXIES]) {
-    const [addr, bits] = entry.split('/');
-    const type = isIP(addr) === 6 ? 'ipv6' : isIP(addr) === 4 ? 'ipv4' : null;
-    if (!type) continue;
-    try {
-      if (bits === undefined) list.addAddress(addr, type);
-      else list.addSubnet(addr, Number(bits), type);
-    } catch {
-      /* 写错的条目忽略 */
-    }
-  }
+  const list = buildTrustedProxyList([...(await dockerProxySubnets().catch(() => [] as string[])), ...EXTRA_TRUSTED_PROXIES]);
   trustedCache = { list, at: Date.now() };
   return list;
 }
-function isHttpsRequest(req: FastifyRequest): boolean {
-  if (req.protocol === 'https') return true;
-  const xfp = req.headers['x-forwarded-proto'];
-  const first = (Array.isArray(xfp) ? xfp[0] : xfp || '').split(',')[0].trim().toLowerCase();
-  return first === 'https';
+function isHttpsRequestSync(req: FastifyRequest): boolean {
+  if (!trustedCache || Date.now() - trustedCache.at >= 60_000) void trustedProxies();
+  return isHttpsFromRequest(req.raw.socket as any, req.headers as Record<string, any>, trustedCache?.list ?? STATIC_TRUSTED_PROXIES);
+}
+async function isHttpsRequest(req: FastifyRequest): Promise<boolean> {
+  const list = await trustedProxies();
+  return isHttpsFromRequest(req.raw.socket as any, req.headers as Record<string, any>, list);
 }
 async function resolveClientIp(socket: any, headers: Record<string, any>): Promise<string> {
-  const peer = (socket?.remoteAddress || '?').replace(/^::ffff:/, '');
-  const type = isIP(peer) === 6 ? 'ipv6' : 'ipv4';
-  const fromProxy = isLoopbackHost(peer) || (isIP(peer) > 0 && (await trustedProxies()).check(peer, type));
-  const xff = headers?.['x-forwarded-for'];
-  const hops = (Array.isArray(xff) ? xff.join(',') : xff || '').split(',').map((s: string) => s.trim()).filter(Boolean);
-  const nearest = hops[hops.length - 1];
-  return fromProxy && nearest ? nearest : peer;
+  return resolveClientIpWithTrusted(socket, headers, await trustedProxies()).ip;
 }
 async function loginSource(req: FastifyRequest): Promise<{ key: string; peer: string; viaProxy: boolean }> {
-  const peer = (req.raw.socket?.remoteAddress || '?').replace(/^::ffff:/, '');
-  const type = isIP(peer) === 6 ? 'ipv6' : 'ipv4';
-  const fromProxy = isLoopbackHost(peer) || (isIP(peer) > 0 && (await trustedProxies()).check(peer, type));
-  const xff = req.headers['x-forwarded-for'];
-  const hops = (Array.isArray(xff) ? xff.join(',') : xff || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const nearest = hops[hops.length - 1];
-  if (fromProxy && nearest) return { key: nearest, peer, viaProxy: true };
-  return { key: peer, peer, viaProxy: false };
+  const r = resolveClientIpWithTrusted(req.raw.socket, req.headers as Record<string, any>, await trustedProxies());
+  return { key: r.ip, peer: r.peer, viaProxy: r.viaProxy };
 }
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 function loginFailCheck(key: string, max: number): boolean {
@@ -375,7 +360,7 @@ app.post('/api/auth/login', async (req, reply) => {
   const token = createSession(u.id);
   reply.setCookie(COOKIE, token, {
     httpOnly: true,
-    secure: isHttpsRequest(req),
+    secure: await isHttpsRequest(req),
     sameSite: 'lax',
     path: '/',
     maxAge: Math.floor(SESSION_TTL_MS / 1000), // 与服务端会话时长一致（WOC_SESSION_DAYS，默认 30 天）
@@ -996,7 +981,12 @@ app.delete('/api/admin/instances/:id', async (req, reply) => {
     return reply.code(409).send({ error: '实例正在创建，请等它结束后再删除（拉取卡住时几分钟内会自动判定失败）' });
   }
   appendPanelLog('INFO', `删除实例「${inst.name}」(id=${id})${purge ? ' · 同时清除数据卷' : ' · 保留数据卷'}`);
-  await removeInstanceContainer(inst, purge);
+  try {
+    await removeInstanceContainer(inst, purge);
+  } catch (e: any) {
+    appendPanelLog('ERROR', `删除实例「${inst.name}」(id=${id}) 失败：${e?.message || e}`);
+    return reply.code(500).send({ error: '删除失败：' + (e?.message || e) });
+  }
   removeInstanceRecord(id);
   for (const key of [id, `${id}:weflow`, `${id}:files`]) {
     controlHolders.delete(key);
@@ -2932,6 +2922,7 @@ if (WATCHDOG_ENABLED) {
   );
 }
 
+await trustedProxies().catch(() => {});
 await app.listen({ port: PORT, host: HOST });
 qualityJob = { phase: 'applying' };
 void Promise.all(listInstances().map(inst => applyDisplayQuality(inst, getDesktopQuality(), 'reconcile'))).then(() => {

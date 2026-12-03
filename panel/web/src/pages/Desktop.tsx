@@ -1691,7 +1691,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const restartInstance = async () => {
     const ok = await confirm({
       title: '重启该实例？',
-      body: `会重建容器（数据保留），${appLabel}重新启动，约十几秒；用于修复卡死/最小化丢失等。`,
+      body: `优先保留容器原地重启（数据与登录态保留），仅在配置或镜像变化时重建容器；${appLabel}重新启动约十几秒，用于修复卡死/最小化丢失等。`,
       confirmText: '重启',
     });
     if (!ok) return;

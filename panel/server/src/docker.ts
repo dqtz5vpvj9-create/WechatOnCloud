@@ -2,6 +2,13 @@ import { hostname } from 'node:os';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { appendInstanceLog, deleteInstanceLog, appendPanelLog, readInstanceLog, readPanelLog, filterSince } from './logs.js';
+import {
+  removeExistingContainerForRebuild,
+  removeInstanceContainer as removeInstanceContainerOp,
+  stopContainerGracefully,
+  stopInstanceContainer as stopInstanceContainerOp,
+  type LifecycleDeps,
+} from './lifecycleOps.js';
 import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import zlib from 'node:zlib';
@@ -1047,14 +1054,9 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean; imag
     });
   }
   if (info) {
-    try {
-      // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
-      await snapshotContainerLog(inst, '容器重建（重启/升级/自愈），保留上一容器最后日志');
-      await stopGracefully(existing, inst.id);
-      await existing.remove({ force: true });
-    } catch {
-      /* 已被移走，正常 */
-    }
+    // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
+    await snapshotContainerLog(inst, '容器重建（重启/升级/自愈），保留上一容器最后日志').catch(() => {});
+    await removeExistingContainerForRebuild(inst.id, existing as any, lifecycleDeps());
   }
   await ensureInstanceVolume(inst, imageOverride || WECHAT_IMAGE).catch((e) => {
     throw provisionError('volume', e);
@@ -1372,51 +1374,27 @@ export async function regenInstanceMachineId(inst: Instance): Promise<void> {
 // 再让 s6 去停 Xvnc（docker/woc-startwm.sh，s6 最多等 S6_SERVICES_GRACETIME=10 秒），实测约 5 秒。
 // 超时（应用卡死不响应）才由 Docker 补 SIGKILL，和以前一样能删掉。超时须比 S6_SERVICES_GRACETIME 长。
 const STOP_GRACE_SEC = 15;
+function lifecycleDeps(): LifecycleDeps {
+  return {
+    stopGraceSec: STOP_GRACE_SEC,
+    getContainer: (name) => docker.getContainer(name) as any,
+    removeVolumeWithData,
+    appendInstanceLog,
+    deleteInstanceLog,
+    warn: (msg) => console.warn(msg),
+  };
+}
 async function stopGracefully(c: Docker.Container, instId?: string): Promise<void> {
-  try {
-    await c.stop({ t: STOP_GRACE_SEC } as any);
-  } catch (e: any) {
-    const code = Number(e?.statusCode);
-    if (code !== 304 && code !== 404) {
-      if (instId) appendInstanceLog(instId, `[lifecycle] 优雅停止失败（status=${code || '?'}）：${e?.message || e}`);
-      console.warn(`[docker] stopGracefully failed (status=${code || '?'}): ${e?.message || e}`);
-    }
-  }
+  await stopContainerGracefully(c as any, lifecycleDeps(), instId);
 }
 
 // 停止实例容器（保留容器与数据卷，可再启动）。
 export function stopInstance(inst: Instance): Promise<void> {
-  return withLifecycle(inst.id, async () => {
-    try {
-      await docker.getContainer(inst.containerName).stop({ t: STOP_GRACE_SEC } as any);
-      appendInstanceLog(inst.id, '容器已停止');
-    } catch (e: any) {
-      const code = Number(e?.statusCode);
-      if (code !== 304 && code !== 404) {
-        appendInstanceLog(inst.id, `[lifecycle] 停止容器失败（status=${code || '?'}）：${e?.message || e}`);
-      }
-    }
-  });
+  return withLifecycle(inst.id, () => stopInstanceContainerOp(inst, lifecycleDeps()));
 }
 
 export function removeInstance(inst: Instance, purgeVolume: boolean): Promise<void> {
-  return withLifecycle(inst.id, async () => {
-    try {
-      const c = docker.getContainer(inst.containerName);
-      if (!purgeVolume) await stopGracefully(c, inst.id); // 数据卷还要留着用：让应用把数据写完再走
-      await c.remove({ force: true });
-    } catch {
-      /* 容器可能已不存在 */
-    }
-    if (purgeVolume) {
-      try {
-        await removeVolumeWithData(inst.volumeName);
-      } catch {
-        /* 卷可能不存在 */
-      }
-      deleteInstanceLog(inst.id); // 彻底删除时一并清掉持久日志
-    }
-  });
+  return withLifecycle(inst.id, () => removeInstanceContainerOp(inst, purgeVolume, lifecycleDeps()));
 }
 
 // 列出"未被任何容器引用的 woc-data-* 数据卷"。判定改为 docker 真实视角（不再仅看 store），
