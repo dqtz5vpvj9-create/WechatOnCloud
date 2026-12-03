@@ -1177,6 +1177,7 @@ export function ensureRunning(inst: Instance): Promise<void> {
 export function restartInstance(inst: Instance): Promise<void> {
   return withLifecycle(inst.id, async () => {
     const container = docker.getContainer(inst.containerName);
+    await snapshotContainerLog(inst, '容器重启（保留数据卷），保留上一容器最后日志').catch(() => {});
     try {
       await container.stop({ t: STOP_GRACE_SEC });
     } catch (error: any) {

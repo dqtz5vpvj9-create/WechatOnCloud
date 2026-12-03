@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           version="$(node -p 'require("./desktop/src-tauri/tauri.conf.json").version')"
           node desktop/scripts/release-manifest.mjs manifest installers "$version" "$GITHUB_REPOSITORY"
-          gh release create "desktop-v$version" installers/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "云微 $version" --prerelease --notes '加入 macOS 文件拖出桥接。构建与自动测试通过，Finder 端到端操作仍需验证。macOS 包使用临时签名，未公证。'
+          gh release create "desktop-v$version" installers/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "云微 $version" --prerelease --notes '同步上游 WechatOnCloud v1.7.1 基线与剪贴板/生命周期稳定性修复。构建与自动测试通过；macOS 包使用临时签名，未公证。'
           gh release view desktop-stable --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create desktop-stable --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title '云微桌面更新通道' --prerelease --notes '应用内更新使用的签名清单；安装包见带版本号的云微桌面 Release。'
           gh release upload desktop-stable installers/latest.json --repo "$GITHUB_REPOSITORY" --clobber
 
