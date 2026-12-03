@@ -3007,8 +3007,10 @@ export async function readClipboardImage(inst: Instance, weflow = false): Promis
     if (cancelClipRestore(screenKey(inst, weflow))) await restoreClipboard(inst, weflow);
     const cmd = [
       ...screenPrelude(weflow, inst),
-      'targets=$(timeout 2 xclip -o -selection clipboard -t TARGETS 2>/dev/null) || { echo "读取应用剪贴板失败，请在应用里重新复制图片后重试" >&2; exit 1; }',
-      'printf "%s\\n" "$targets" | grep -qxF image/png || { echo "剪贴板里没有图片，请先在应用里复制图片" >&2; exit 3; }',
+      'trc=0; targets=$(timeout 2 xclip -o -selection clipboard -t TARGETS 2>/tmp/.woc-clip.targets.err) || trc=$?',
+      'if [ "$trc" -eq 124 ]; then echo "读取应用剪贴板超时，请在应用里重新复制图片后重试" >&2; exit 1; fi',
+      'if [ "$trc" -ne 0 ] && grep -qi "open display" /tmp/.woc-clip.targets.err 2>/dev/null; then echo "读取应用剪贴板失败，请在应用里重新复制图片后重试" >&2; exit 1; fi',
+      'if [ "$trc" -ne 0 ] || ! printf "%s\\n" "$targets" | grep -qxF image/png; then echo "剪贴板里没有图片，请先在应用里复制图片" >&2; exit 3; fi',
       // execCapture 按 UTF-8 收取 stdout；先 base64 保证二进制完整，并限制输出大小。
       'set +e',
       `timeout 45 xclip -o -selection clipboard -t image/png 2>/dev/null | head -c ${CLIPBOARD_IMAGE_MAX + 1} | base64 -w0`,
@@ -3018,7 +3020,7 @@ export async function readClipboardImage(inst: Instance, weflow = false): Promis
       '  echo "读取剪贴板图片失败或超时，请重新复制图片后重试" >&2; exit 1',
       'fi',
     ].join('\n');
-    const png = Buffer.from((await execCapture(inst, ['bash', '-c', cmd])).trim(), 'base64');
+    const png = Buffer.from((await execCapture(inst, ['bash', '-c', screenCommand(cmd, weflow, inst)])).trim(), 'base64');
     if (png.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB，无法复制');
     const signature = Buffer.from('89504e470d0a1a0a', 'hex');
     const end = Buffer.from('0000000049454e44ae426082', 'hex');
