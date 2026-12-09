@@ -251,3 +251,13 @@ docker compose -f docker-compose.yml -f docker-compose.fork.yml up -d
 <a href="https://github.com/Gloridust/WechatOnCloud/issues">反馈问题</a> ·
 <a href="https://github.com/Gloridust/WechatOnCloud/pulls">参与贡献</a></sub>
 </div>
+
+## 本地构建与测试产物
+
+原有 `npm run build`、`npm run dev`、`npm test`、`npm run check` 和 `npm run test:e2e` 已接入项目产物生命周期。缺少依赖时根据锁文件执行 `npm ci`；任务结束后回收本次安装的依赖、npm 下载缓存和临时测试配置。并行任务共享依赖时，最后一个任务退出后回收。`dev`、`start` 和 `updater` 在运行期间保留所需文件。
+
+`.artifact-policy.json` 规定 Cargo 中间缓存上限为 512 MiB、保留期 7 天；测试日志和结果上限为 128 MiB、保留期 7 天。清理保留可执行文件、运行库、安装包、签名和运行资源。默认 WebView 测试配置位于独立任务目录，结束后删除；调用者指定的外部配置路径保持原有归属。
+
+原生测试使用 `npm run test:native`，端到端测试使用原有 `npm run test:e2e`。直接运行 Cargo 时，dev/test 配置关闭调试符号和增量缓存；通过项目任务入口运行时还会执行容量与保留期治理。异常终止的任务目录在下次入口执行时检查并回收，活动进程和已跟踪文件受到保护。清理失败会输出路径并返回失败状态。
+
+`npm run test:artifacts` 验证正常退出、任务失败、启动失败、崩溃遗留、并行保护、路径边界、链接、npm 参数传递与独立容器构建。仓库模式要求 Node.js、npm 和 Git；面板 Docker 构建继续使用独立包上下文。

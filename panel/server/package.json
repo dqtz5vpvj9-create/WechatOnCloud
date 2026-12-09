@@ -3,11 +3,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts",
-    "dev": "tsx watch src/index.ts",
-    "start": "tsx src/index.ts",
-    "updater": "tsx src/updater-entry.ts"
+    "check": "node scripts/managed-task.mjs artifact:check",
+    "test": "node scripts/managed-task.mjs artifact:test",
+    "dev": "node scripts/managed-task.mjs artifact:dev",
+    "start": "node scripts/managed-task.mjs artifact:start",
+    "updater": "node scripts/managed-task.mjs artifact:updater",
+    "artifact:dev": "tsx watch src/index.ts",
+    "artifact:test": "node --import tsx --test tests/*.test.ts",
+    "artifact:check": "tsc --noEmit",
+    "artifact:start": "tsx src/index.ts",
+    "artifact:updater": "tsx src/updater-entry.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^9.4.0",

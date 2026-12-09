@@ -4,10 +4,16 @@
   "version": "0.2.6",
   "type": "module",
   "scripts": {
-    "icon": "tauri icon ../panel/web/public/icon-512.png",
-    "dev": "tauri dev",
-    "build": "tauri build",
-    "test:e2e": "e2e run"
+    "icon": "node scripts/managed-task.mjs artifact:icon",
+    "dev": "node scripts/managed-task.mjs artifact:dev",
+    "build": "node scripts/managed-task.mjs artifact:build",
+    "test:e2e": "node scripts/managed-task.mjs artifact:test:e2e",
+    "artifact:dev": "tauri dev",
+    "artifact:build": "tauri build",
+    "artifact:test:e2e": "e2e run",
+    "test:artifacts": "node --test ../scripts/artifacts/*.test.mjs",
+    "test:native": "node ../scripts/artifacts/run.mjs --cargo test --manifest-path src-tauri/Cargo.toml --locked",
+    "artifact:icon": "tauri icon ../panel/web/public/icon-512.png"
   },
   "devDependencies": {
     "@e2e-dev/web": "0.15.4",
@@ -16,4 +22,3 @@
     "playwright": "1.64.1"
   }
 }
-

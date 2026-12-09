@@ -1,0 +1,8 @@
+{
+  "ephemeralDependencies": ["desktop/node_modules", "panel/web/node_modules", "panel/server/node_modules"],
+  "caches": [
+    {"kind": "cargo", "paths": ["desktop/src-tauri/target"], "maxBytes": 536870912, "maxAgeDays": 7},
+    {"paths": ["desktop/.e2e/logs", "desktop/test-results"], "maxBytes": 134217728, "maxAgeDays": 7},
+    {"paths": ["panel/web/node_modules/.vite", "panel/web/node_modules/.cache"], "maxBytes": 134217728, "maxAgeDays": 7}
+  ]
+}

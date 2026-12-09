@@ -3,12 +3,18 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "icons": "node scripts/gen-icons.mjs",
-    "dev": "vite",
-    "build": "npm run icons && vite build",
-    "preview": "vite preview"
+    "check": "node scripts/managed-task.mjs artifact:check",
+    "test": "node scripts/managed-task.mjs artifact:test",
+    "icons": "node scripts/managed-task.mjs artifact:icons",
+    "dev": "node scripts/managed-task.mjs artifact:dev",
+    "build": "node scripts/managed-task.mjs artifact:build",
+    "preview": "node scripts/managed-task.mjs artifact:preview",
+    "artifact:dev": "vite",
+    "artifact:build": "npm run icons && vite build",
+    "artifact:test": "node --experimental-strip-types --test tests/*.test.ts",
+    "artifact:check": "tsc --noEmit",
+    "artifact:icons": "node scripts/gen-icons.mjs",
+    "artifact:preview": "vite preview"
   },
   "dependencies": {
     "react": "^18.3.1",
