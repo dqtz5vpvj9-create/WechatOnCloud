@@ -149,3 +149,6 @@ dist
 
 # Impeccable 本地评审截图（不入库）
 .impeccable/review/
+
+# Managed task scratch and leases
+/.artifact-runs/

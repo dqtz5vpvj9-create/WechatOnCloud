@@ -14,7 +14,7 @@ $env:WOC_E2E_CDP_PORT = '9434'
 $env:WOC_E2E_PROFILE = Join-Path (Resolve-Path -LiteralPath '.e2e').Path ('clipboard-profile-' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 $env:WOC_DESKTOP_EXE = Join-Path (Resolve-Path -LiteralPath 'src-tauri/target/debug').Path 'yunwei.exe'
 try {
-    & npx.cmd e2e run tests/native-clipboard-image.e2e.ts --config e2e.config.ts
+    & npm.cmd run test:e2e -- tests/native-clipboard-image.e2e.ts --config e2e.config.ts
     $code = $LASTEXITCODE
 } finally {
     if ($null -eq $original) { [System.Windows.Forms.Clipboard]::Clear() }

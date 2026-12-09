@@ -1,0 +1,20 @@
+name: artifact-governance
+on:
+  push:
+    paths: ['scripts/artifacts/**', '**/managed-task.mjs', '.artifact-policy.json', '.github/workflows/artifact-governance.yml']
+  pull_request:
+    paths: ['scripts/artifacts/**', '**/managed-task.mjs', '.artifact-policy.json', '.github/workflows/artifact-governance.yml']
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm --prefix desktop run test:artifacts
