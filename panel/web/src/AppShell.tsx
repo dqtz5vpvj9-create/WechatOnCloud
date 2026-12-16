@@ -399,6 +399,10 @@ function startLiveNotifications(registration?: ServiceWorkerRegistration) {
     (window as any).__WOC_LIVE_NOTIFICATIONS_READY__ = true;
     window.dispatchEvent(new Event('woc-live-notifications-ready'));
   };
+  source.onerror = () => {
+    // EventSource handles reconnection. Report the gap until the next open.
+    if (liveNotificationSource === source) (window as any).__WOC_LIVE_NOTIFICATIONS_READY__ = false;
+  };
   source.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);

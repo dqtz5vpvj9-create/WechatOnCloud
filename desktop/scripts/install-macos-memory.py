@@ -73,7 +73,7 @@ def stop_installed():
         time.sleep(0.2)
 
 
-def install(revision):
+def install(revision, check_memory=False):
     if not TARGET.exists():
         raise RuntimeError('This updater requires an existing 云微.app.')
     validate(TARGET)
@@ -108,7 +108,15 @@ def install(revision):
         remove_stage = False
         try:
             validate(TARGET, revision)
-            run('/usr/bin/open', '-gj', TARGET)
+            if check_memory:
+                log_dir = Path.home() / 'Library/Logs' / IDENTIFIER
+                log_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(prefix='window-', suffix='.log', dir=log_dir,
+                                                 delete=False) as report:
+                    print(f'Window state log: {report.name}', flush=True)
+                run('/usr/bin/open', '-g', '--stdout', report.name, TARGET, '--args', '--memory-check')
+            else:
+                run('/usr/bin/open', '-gj', TARGET)
             deadline = time.monotonic() + 12
             while not installed_pids() and time.monotonic() < deadline:
                 time.sleep(0.2)
@@ -139,7 +147,11 @@ def install(revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install', action='store_true')
+    parser.add_argument('--check-memory', action='store_true',
+                        help='After installation, record four window state samples over 115 seconds.')
     args = parser.parse_args()
+    if args.check_memory and not args.install:
+        parser.error('--check-memory requires --install')
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('Build this preview on the target Apple Silicon Mac.')
     # Tauri uses Apple's recursive xattr during signing. A Python package of the
@@ -167,7 +179,7 @@ def main():
     run('/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', SOURCE)
     validate(SOURCE, revision)
     if args.install:
-        install(revision)
+        install(revision, args.check_memory)
 
 
 if __name__ == '__main__':

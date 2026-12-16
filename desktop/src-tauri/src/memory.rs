@@ -108,6 +108,37 @@ pub fn track_visibility(app: &AppHandle, shown: bool) {
     });
 }
 
+/// A bounded opt-in check for the installed Mac app. Only record fixed flags,
+/// never an account, location, title, notification payload or arbitrary JS result.
+#[cfg(target_os = "macos")]
+pub fn check_window(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let start = tokio::time::Instant::now();
+        for seconds in [10, 45, 75, 115] {
+            tokio::time::sleep_until(start + std::time::Duration::from_secs(seconds)).await;
+            let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+                break;
+            };
+            let enabled = app
+                .state::<TaskbarState>()
+                .extreme_memory
+                .load(Ordering::Acquire);
+            let _ = window.eval_with_callback(
+                r#"[typeof window.__yunweiMemoryMode === 'function', !!document.hidden,
+                    !!window.__yunweiDisplaySuspended, !!window.__WOC_LIVE_NOTIFICATIONS_READY__,
+                    !!document.querySelector('iframe.iv-frame:not([src="about:blank"])')]"#,
+                move |value| {
+                    if let Ok([loaded, hidden, suspended, stream_opened, viewer]) =
+                        serde_json::from_str::<[bool; 5]>(&value)
+                    {
+                        println!("memory-check seconds={seconds} enabled={enabled} loaded={loaded} hidden={hidden} suspended={suspended} stream_opened={stream_opened} viewer={viewer}");
+                    }
+                },
+            );
+        }
+    });
+}
+
 pub fn change(app: &AppHandle, item: &CheckMenuItem<Wry>) {
     let Ok(active) = item.is_checked() else {
         return;

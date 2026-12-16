@@ -1067,9 +1067,13 @@ pub fn run() {
                 .initialization_script(include_str!("update-status.js"))
                 .on_download(downloads::handle);
             #[cfg(target_os = "macos")]
-            let main = main.initialization_script_for_all_frames(include_str!(
-                "../../../panel/web/public/webkit-input.js"
-            ));
+            let main = main
+                // Allow the notification stream to run with throttled timers
+                // even when the display stays parked for several minutes.
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
+                .initialization_script_for_all_frames(include_str!(
+                    "../../../panel/web/public/webkit-input.js"
+                ));
             let main = if cfg!(target_os = "macos") {
                 main.initialization_script(include_str!("memory.js"))
                     .on_page_load(|window, page| {
@@ -1081,6 +1085,10 @@ pub fn run() {
                 main
             };
             main.build()?;
+            #[cfg(target_os = "macos")]
+            if std::env::args_os().any(|flag| flag == "--memory-check") {
+                memory::check_window(app.handle().clone());
+            }
 
             let result = app.global_shortcut().on_shortcut("Alt+W", |app, _, event| {
                 let state = app.state::<TaskbarState>();

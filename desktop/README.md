@@ -28,7 +28,9 @@
 
 Apple Silicon 本地开发包在目标 Mac 的独立、干净且已同步的仓库目录中构建。执行 `python3 desktop/scripts/install-macos-memory.py` 检查源码并构建。指定 `--install` 时，同时校验现有应用身份、签名和新包的架构，原子替换 `/Applications/云微.app`，启动检查成功后释放旧包。该版本使用本机 ad hoc 签名，未公证，未发布到正式更新通道。
 
-在 `desktop` 目录运行 `node --test scripts/memory.test.mjs` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked`。实机复测应对照同一会话的前台、隐藏 30 秒、恢复和连续切换，分别记录主进程与归属于本应用的 WebKit 进程物理内存。检查后台消息、菜单栏未读、单击通知、Option+W、断线重连和文件传输。只有实际测量才能确认内存降幅。
+在 `desktop` 目录运行 `node --test scripts/memory.test.mjs` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked`。实机复测使用 `python3 scripts/measure-macos-memory.py --duration 120`，每五秒输出一条 JSON，只统计主进程与归属于本应用的 WebKit 进程物理内存。唤醒次数是进程启动以来的计数，计算差值时核对 PID 和启动时间。
+
+安装脚本同时传入 `--install --check-memory` 时，启动后第 10、45、75 和 115 秒记录窗口状态到 `~/Library/Logs/cn.lixinrui.yunwei/`。可依次保持画面开启、隐藏 30 秒、恢复、再次隐藏。记录只含开关、脚本是否加载、页面是否隐藏、是否暂停、消息流是否打开过和画面是否挂载。旧面板的流状态只表示曾经连通。仍需检查实际后台消息、菜单栏未读、单击通知、Option+W、断线重连和文件传输。
 
 ## 应用内更新（0.2.0 起）
 
