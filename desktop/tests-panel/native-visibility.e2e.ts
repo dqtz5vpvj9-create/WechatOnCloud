@@ -2,6 +2,9 @@ import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const memoryScript = readFileSync(new URL('../src-tauri/src/memory.js', import.meta.url), 'utf8');
 
 test('native hide/show retains its WebSocket even after the old idle timeout', async ({ app, browser }) => {
   let connections = 0;
@@ -27,7 +30,7 @@ test('native hide/show retains its WebSocket even after the old idle timeout', a
       const timers = new Map<number, () => void>();
       let next = -1;
       window.setTimeout = ((callback: () => void, delay?: number, ...args: any[]) => {
-        if (delay !== 60_000) return originalSet(callback, delay, ...args);
+        if (delay !== 60_000 && delay !== 20_000) return originalSet(callback, delay, ...args);
         const id = next--;
         timers.set(id, callback);
         return id;
@@ -70,6 +73,26 @@ test('native hide/show retains its WebSocket even after the old idle timeout', a
     expect(connections).toBe(1);
     expect(await browser.evaluate(() => document.querySelector('iframe')!.contentWindow!.document === (window as any).originalFrame)).toBe(true);
     await expect.poll(() => sockets.size).toBe(1);
+
+    // The optional Mac mode must release the real display socket but retain
+    // the viewer and avoid reconnecting when a quick switch cancels sleep.
+    const src = await browser.locator('iframe').getAttribute('src');
+    await browser.evaluate(source => {
+      new Function(source.replace('https://wechat.tail.lixinrui000.cn', location.origin))();
+      (window as any).__yunweiMemoryMode(true, true);
+    }, memoryScript);
+    await visibility(false);
+    await visibility(true);
+    await browser.evaluate(() => (window as any).expireBackground());
+    expect(connections).toBe(1);
+    await visibility(false);
+    await browser.evaluate(() => (window as any).expireBackground());
+    await expect.poll(() => browser.locator('iframe').getAttribute('src')).toBe('about:blank');
+    await expect.poll(() => sockets.size).toBe(0);
+    await visibility(true);
+    await expect.poll(() => browser.locator('iframe').getAttribute('src')).toBe(src);
+    await expect.poll(() => sockets.size).toBe(1);
+    expect(connections).toBe(2);
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
-
-const maxFrameSize = 4 * 1024 * 1024;
+import { PreviewFrames } from './previewFrames';
 
 export function SharedDesktop({ id, controller, takeControl, takingControl }: {
   id: string;
@@ -17,6 +16,13 @@ export function SharedDesktop({ id, controller, takeControl, takingControl }: {
     let retry: ReturnType<typeof setTimeout>;
     let imageUrl: string | undefined;
     let disposed = false;
+    const element = image.current;
+    const releaseFrame = () => {
+      element?.removeAttribute('src');
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = undefined;
+      if (!disposed) setHasFrame(false);
+    };
     async function connect() {
       if (disposed || document.hidden || request) return;
       const active = new AbortController();
@@ -25,22 +31,14 @@ export function SharedDesktop({ id, controller, takeControl, takingControl }: {
         const response = await api.sharedDesktop(id, active.signal);
         if (!response.ok || !response.body) throw new Error('Preview unavailable');
         const reader = response.body.getReader();
-        let data = new Uint8Array(0);
+        const frames = new PreviewFrames();
         while (!active.signal.aborted) {
           const { done, value } = await reader.read();
           if (done || active.signal.aborted) break;
-          const merged = new Uint8Array(data.length + value.length);
-          merged.set(data);
-          merged.set(value, data.length);
-          data = merged;
-          while (data.length >= 4) {
-            const length = new DataView(data.buffer, data.byteOffset, 4).getUint32(0);
-            if (length < 1 || length > maxFrameSize) throw new Error('Invalid preview size');
-            if (data.length < length + 4) break;
-            const frame = data.slice(4, length + 4);
-            data = data.subarray(length + 4);
+          const frame = frames.push(value);
+          if (frame && element) {
             const url = URL.createObjectURL(new Blob([frame], { type: 'image/jpeg' }));
-            if (image.current) image.current.src = url;
+            element.src = url;
             if (imageUrl) URL.revokeObjectURL(imageUrl);
             imageUrl = url;
             setHasFrame(true);
@@ -49,13 +47,19 @@ export function SharedDesktop({ id, controller, takeControl, takingControl }: {
       } catch { /* Retry when the capture restarts or the network returns. */ }
       finally {
         active.abort();
-        if (request === active) request = undefined;
-        if (!disposed && !document.hidden) retry = setTimeout(connect, 1500);
+        if (request === active) {
+          request = undefined;
+          if (!disposed && !document.hidden) retry = setTimeout(connect, 1500);
+        }
       }
     }
     function visibilityChanged() {
       clearTimeout(retry);
-      if (document.hidden) request?.abort();
+      if (document.hidden) {
+        request?.abort();
+        request = undefined;
+        releaseFrame();
+      }
       else void connect();
     }
     document.addEventListener('visibilitychange', visibilityChanged);
@@ -65,7 +69,7 @@ export function SharedDesktop({ id, controller, takeControl, takingControl }: {
       clearTimeout(retry);
       request?.abort();
       document.removeEventListener('visibilitychange', visibilityChanged);
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      releaseFrame();
     };
   }, [id]);
 

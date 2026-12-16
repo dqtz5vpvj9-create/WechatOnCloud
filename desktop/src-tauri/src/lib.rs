@@ -17,6 +17,7 @@ use tauri_plugin_notification::NotificationExt;
 mod clipboard;
 mod downloads;
 mod file_drag;
+mod memory;
 mod updater;
 
 const MAIN_WINDOW: &str = "main";
@@ -28,6 +29,8 @@ const PREVIEW_ROW_HEIGHT: f64 = 60.0;
 
 #[derive(Default)]
 struct TaskbarState {
+    extreme_memory: AtomicBool,
+    blink_thread: Mutex<Option<thread::Thread>>,
     unread: AtomicU32,
     attention_requests: AtomicU32,
     tray_icon_updates: AtomicU32,
@@ -38,6 +41,7 @@ struct TaskbarState {
     dismissed_messages: Mutex<HashMap<String, u32>>,
     tray_preview_hovered: AtomicBool,
     tray_preview_generation: AtomicU32,
+    preview_retirement: AtomicU32,
     tray_rect: Mutex<Option<Rect>>,
     shortcut_down: AtomicBool,
     shortcut_registered: AtomicBool,
@@ -163,7 +167,24 @@ fn unread_overlay(count: u32) -> Image<'static> {
 }
 
 fn update_tray_tooltip(app: &AppHandle, count: u32) {
+    let state = app.state::<TaskbarState>();
+    if let Ok(worker) = state.blink_thread.lock() {
+        if let Some(worker) = worker.as_ref() {
+            worker.unpark();
+        }
+    }
     if let Some(tray) = app.tray_by_id("yunwei") {
+        #[cfg(target_os = "macos")]
+        {
+            let badge = (state.extreme_memory.load(Ordering::Acquire) && count > 0).then(|| {
+                if count > 99 {
+                    "99+".to_owned()
+                } else {
+                    count.to_string()
+                }
+            });
+            let _ = tray.set_title(badge);
+        }
         let _ = tray.set_tooltip((count == 0).then_some("云微"));
     }
 }
@@ -184,7 +205,7 @@ fn clear_taskbar_unread(window: &tauri::Window, state: &TaskbarState) {
         messages.clear();
     }
     if let Some(preview) = window.app_handle().get_webview_window(TRAY_PREVIEW_WINDOW) {
-        let _ = preview.hide();
+        hide_preview(&preview);
     }
     update_tray_tooltip(window.app_handle(), 0);
 }
@@ -290,7 +311,7 @@ fn apply_desktop_notification(
         update_tray_tooltip(app, count);
         if count == 0 {
             if let Some(preview) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
-                let _ = preview.hide();
+                hide_preview(&preview);
             }
         } else if let Some(preview) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
             if preview.is_visible().unwrap_or(false) {
@@ -313,7 +334,7 @@ fn apply_desktop_notification(
             .map_err(|error| error.to_string())?
             .clear();
         if let Some(preview) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
-            let _ = preview.hide();
+            hide_preview(&preview);
         }
     } else {
         set_unread_badge(&window.as_ref().window(), count).map_err(|error| error.to_string())?;
@@ -437,7 +458,7 @@ fn dismiss_tray_message(
     }
     if count == 0 {
         if let Some(preview) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
-            let _ = preview.hide();
+            hide_preview(&preview);
         }
     } else if let Some(rect) = state.tray_rect.lock().ok().and_then(|rect| *rect) {
         show_tray_preview(&app, rect);
@@ -522,7 +543,7 @@ fn main_window_is_foreground(window: &WebviewWindow) -> bool {
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(preview) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
-        let _ = preview.hide();
+        hide_preview(&preview);
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         if window.is_visible().unwrap_or(false) && main_window_is_foreground(&window) {
@@ -652,6 +673,71 @@ fn rect_in_physical_pixels(rect: Rect, scale_factor: f64) -> (f64, f64, f64, f64
     (x, y, width, height)
 }
 
+fn build_tray_preview(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    WebviewWindowBuilder::new(
+        app,
+        TRAY_PREVIEW_WINDOW,
+        WebviewUrl::App("tray-preview.html".into()),
+    )
+    .title("微信未读消息")
+    .inner_size(PREVIEW_WIDTH, PREVIEW_CHROME_HEIGHT + PREVIEW_ROW_HEIGHT)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focused(false)
+    .focusable(false)
+    .accept_first_mouse(true)
+    .transparent(cfg!(target_os = "windows"))
+    .visible(false)
+    .on_page_load(|window, page| {
+        if page.event() == tauri::webview::PageLoadEvent::Finished {
+            // The first hover can arrive before the page defines its renderer.
+            let state = window.state::<TaskbarState>();
+            let count = state.unread.load(Ordering::Relaxed);
+            let messages = state
+                .tray_messages
+                .lock()
+                .map(|items| items.clone())
+                .unwrap_or_default();
+            let payload = serde_json::json!({ "count": count, "messages": messages });
+            let _ = window.eval(format!("window.renderTrayPreview?.({payload})"));
+        }
+    })
+    .build()
+}
+
+fn hide_preview(preview: &WebviewWindow) {
+    let _ = preview.hide();
+    let state = preview.state::<TaskbarState>();
+    if !state.extreme_memory.load(Ordering::Acquire) {
+        return;
+    }
+    let generation = state
+        .preview_retirement
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    let app = preview.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        // Reuse during quick pointer crossings. Never keep a WebView alive via this future.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = ui.state::<TaskbarState>();
+            if state.extreme_memory.load(Ordering::Acquire)
+                && state.preview_retirement.load(Ordering::Relaxed) == generation
+            {
+                if let Some(window) = ui.get_webview_window(TRAY_PREVIEW_WINDOW) {
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.destroy();
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn show_tray_preview(app: &AppHandle, rect: Rect) {
     let state = app.state::<TaskbarState>();
     state
@@ -665,7 +751,11 @@ fn show_tray_preview(app: &AppHandle, rect: Rect) {
         Ok(messages) if count > 0 && !messages.is_empty() => messages.clone(),
         _ => return,
     };
-    let Some(window) = app.get_webview_window(TRAY_PREVIEW_WINDOW) else {
+    state.preview_retirement.fetch_add(1, Ordering::Relaxed);
+    let Some(window) = app
+        .get_webview_window(TRAY_PREVIEW_WINDOW)
+        .or_else(|| build_tray_preview(app).ok())
+    else {
         return;
     };
 
@@ -673,7 +763,7 @@ fn show_tray_preview(app: &AppHandle, rect: Rect) {
     let height = PREVIEW_CHROME_HEIGHT + rows as f64 * PREVIEW_ROW_HEIGHT;
     let _ = window.set_size(LogicalSize::new(PREVIEW_WIDTH, height));
     let payload = serde_json::json!({ "count": count, "messages": messages });
-    let _ = window.eval(format!("window.renderTrayPreview({payload})"));
+    let _ = window.eval(format!("window.renderTrayPreview?.({payload})"));
 
     let scale_factor = window.scale_factor().unwrap_or(1.0);
     let (icon_x, icon_y, icon_width, _icon_height) = rect_in_physical_pixels(rect, scale_factor);
@@ -773,7 +863,7 @@ fn hide_tray_preview_later(app: AppHandle, delay_ms: u64) {
             if inside {
                 hide_tray_preview_later(main_app.clone(), 450);
             } else {
-                let _ = window.hide();
+                hide_preview(&window);
             }
         });
     });
@@ -820,7 +910,7 @@ fn open_tray_message(
 ) -> Result<(), String> {
     let route = wechat_message_route(&url).ok_or_else(|| "invalid message route".to_owned())?;
     if let Some(window) = app.get_webview_window(TRAY_PREVIEW_WINDOW) {
-        let _ = window.hide();
+        hide_preview(&window);
     }
     if let Some(tag) = tag {
         dismiss_tray_message(app.clone(), window, state, tag)?;
@@ -831,6 +921,7 @@ fn open_tray_message(
 
 fn start_tray_blinker(app: AppHandle, icon: Image<'static>) {
     thread::spawn(move || {
+        *app.state::<TaskbarState>().blink_thread.lock().unwrap() = Some(thread::current());
         let mut hidden_rgba = icon.rgba().to_vec();
         for pixel in hidden_rgba.chunks_exact_mut(4) {
             if pixel[3] > 0 {
@@ -842,7 +933,8 @@ fn start_tray_blinker(app: AppHandle, icon: Image<'static>) {
         let mut was_blinking = false;
         loop {
             let state = app.state::<TaskbarState>();
-            let blinking = state.tray_blinking.load(Ordering::Relaxed);
+            let blinking = state.tray_blinking.load(Ordering::Relaxed)
+                && !state.extreme_memory.load(Ordering::Acquire);
             if let Some(tray) = app.tray_by_id("yunwei") {
                 if blinking {
                     visible = !visible;
@@ -861,7 +953,11 @@ fn start_tray_blinker(app: AppHandle, icon: Image<'static>) {
                     was_blinking = false;
                 }
             }
-            thread::sleep(Duration::from_millis(500));
+            if blinking {
+                thread::park_timeout(Duration::from_millis(500));
+            } else {
+                thread::park();
+            }
         }
     });
 }
@@ -948,6 +1044,11 @@ pub fn run() {
             open_download_path
         ])
         .setup(move |app| {
+            let memory_item = if cfg!(target_os = "macos") {
+                Some(memory::menu_item(app.handle())?)
+            } else {
+                None
+            };
             let config = app
                 .config()
                 .app
@@ -963,6 +1064,16 @@ pub fn run() {
             let main = main.initialization_script_for_all_frames(include_str!(
                 "../../../panel/web/public/webkit-input.js"
             ));
+            let main = if cfg!(target_os = "macos") {
+                main.initialization_script(include_str!("memory.js"))
+                    .on_page_load(|window, page| {
+                        if page.event() == tauri::webview::PageLoadEvent::Finished {
+                            memory::sync(&window);
+                        }
+                    })
+            } else {
+                main
+            };
             main.build()?;
 
             let result = app.global_shortcut().on_shortcut("Alt+W", |app, _, event| {
@@ -984,32 +1095,20 @@ pub fn run() {
                 eprintln!("Could not register Alt/Option+W: {error}");
             }
 
-            WebviewWindowBuilder::new(
-                app,
-                TRAY_PREVIEW_WINDOW,
-                WebviewUrl::App("tray-preview.html".into()),
-            )
-            .title("微信未读消息")
-            .inner_size(PREVIEW_WIDTH, PREVIEW_CHROME_HEIGHT + PREVIEW_ROW_HEIGHT)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(false)
-            .focused(false)
-            .focusable(false)
-            // Nonactivating macOS previews must deliver the first click to WKWebView.
-            .accept_first_mouse(true)
-            .transparent(cfg!(target_os = "windows"))
-            .visible(false)
-            .build()?;
+            if !cfg!(target_os = "macos") {
+                build_tray_preview(app.handle())?;
+            }
 
             let open = MenuItem::with_id(app, "open", "打开云微", true, None::<&str>)?;
             let dismiss =
                 MenuItem::with_id(app, "dismiss", "忽略全部未读提醒", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let updates = MenuItem::with_id(app, "updates", "检查更新…", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &dismiss, &updates, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &dismiss])?;
+            if let Some(item) = &memory_item {
+                menu.append(item)?;
+            }
+            menu.append_items(&[&updates, &quit])?;
 
             let configured_icon = app
                 .default_window_icon()
@@ -1024,7 +1123,12 @@ pub fn run() {
                 .tooltip("云微")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "memory" => {
+                        if let Some(item) = &memory_item {
+                            memory::change(app, item);
+                        }
+                    }
                     "open" => open_default_app(app),
                     "updates" => {
                         show_main_window(app);
@@ -1054,7 +1158,7 @@ pub fn run() {
                         if let Some(preview) =
                             tray.app_handle().get_webview_window(TRAY_PREVIEW_WINDOW)
                         {
-                            let _ = preview.hide();
+                            hide_preview(&preview);
                         }
                         open_default_app(tray.app_handle());
                     }

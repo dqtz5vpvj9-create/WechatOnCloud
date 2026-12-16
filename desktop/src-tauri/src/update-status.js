@@ -46,6 +46,21 @@
   }
   const poll = () => { void invoke('status').then(render).catch(() => {}); };
   window.addEventListener('yunwei-check-updates', async () => { manual = true; dismissed = undefined; render({phase:'checking'}); render(await invoke('check')); });
-  window.addEventListener('DOMContentLoaded', poll, {once:true});
-  setInterval(poll, 1500);
+  let timer;
+  let hidden = false;
+  function sync() {
+    if (hidden || document.hidden) {
+      clearInterval(timer);
+      timer = undefined;
+    } else if (document.body && timer === undefined) {
+      poll();
+      timer = setInterval(poll, 1500);
+    }
+  }
+  window.addEventListener('woc-native-visibility', event => {
+    hidden = event.detail?.visible === false;
+    sync();
+  });
+  window.addEventListener('DOMContentLoaded', sync, {once:true});
+  document.addEventListener('visibilitychange', sync);
 })();

@@ -57,8 +57,22 @@ test('opening the desktop clears old reminders permanently while future backgrou
   await expect.poll(count).toBe(0);
   await send({ snapshot: true, count: 3, sessions: [old] });
   await expect.poll(count).toBe(0);
+  // Pause the desktop while keeping the original notification subscription.
+  await browser.evaluate(() => {
+    const w = window as any;
+    w.originalSource = w.notificationTest.source;
+    w.__yunweiDisplaySuspended = true;
+    window.dispatchEvent(new CustomEvent('woc-display-suspended', { cancelable: true }));
+  });
+  await expect.poll(() => browser.locator('iframe.iv-frame').getAttribute('src')).toBe('about:blank');
   await send(fresh);
   await expect.poll(count).toBe(1);
+  expect(await browser.evaluate(() => (window as any).originalSource === (window as any).notificationTest.source)).toBe(true);
+  await browser.evaluate(() => {
+    (window as any).__yunweiDisplaySuspended = false;
+    window.dispatchEvent(new CustomEvent('woc-display-suspended', { cancelable: true }));
+  });
+  await expect.poll(() => browser.locator('iframe.iv-frame').getAttribute('src')).not.toBe('about:blank');
   await send({ snapshot: true, count: 4, sessions: [old, fresh] });
   await expect.poll(count).toBe(1);
   expect(await browser.evaluate(() => (window as any).notificationTest.updates.at(-1).sessions.map((s: any) => s.tag))).toEqual(['new-chat']);

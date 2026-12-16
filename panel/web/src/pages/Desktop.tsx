@@ -782,7 +782,22 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   const [probing, setProbing] = useState(true);
   const offline = inst ? inst.runtime !== 'running' : false;
   const installed = !!inst && inst.wechat.installed && inst.wechat.phase !== 'downloading';
-  const showVnc = !!inst && !offline && installed;
+  const [displaySuspended, setDisplaySuspended] = useState(() => !!(window as any).__yunweiDisplaySuspended);
+  useEffect(() => {
+    const sync = (event?: Event) => {
+      event?.preventDefault(); // The shell can skip its older-panel iframe fallback.
+      const sleeping = !!(window as any).__yunweiDisplaySuspended;
+      if (sleeping) {
+        setFrameLoaded(false);
+        setLoadStuck(false);
+      }
+      setDisplaySuspended(sleeping);
+    };
+    window.addEventListener('woc-display-suspended', sync);
+    sync();
+    return () => window.removeEventListener('woc-display-suspended', sync);
+  }, []);
+  const showVnc = !!inst && !offline && installed && !displaySuspended;
   const { state: displayQuality, constrained } = useDisplayQuality();
   useEffect(() => {
     if (!FILES_SCREEN || !id || !showVnc || !frameLoaded || !frameRef.current) return;
@@ -837,13 +852,13 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   // 实例未就绪（启动中 / 安装中 / 上下文状态未刷新）时，每 3s 拉取最新状态：
   // 就绪后自动进入桌面，无需手动刷新（修复"安装完进度 100% 仍提示无实例"）。
   useEffect(() => {
-    if (showVnc || !id) return;
+    if (displaySuspended || showVnc || !id) return;
     const t = window.setInterval(() => {
       if (!document.hidden) reload();
     }, 3000);
     return () => window.clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showVnc, id]);
+  }, [showVnc, id, displaySuspended]);
 
   // 文件拖到窗口 → 弹出落区（覆盖 iframe 接住 drop）
   useEffect(() => {
@@ -1400,7 +1415,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   };
 
   useEffect(() => {
-    if (!showFiles) return;
+    if (!showFiles || displaySuspended) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -1409,7 +1424,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     };
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [showFiles, refreshFiles]);
+  }, [showFiles, refreshFiles, displaySuspended]);
 
   if (!id) {
     nav('/', { replace: true });
@@ -1933,11 +1948,15 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
           <iframe
             ref={frameRef}
             className="iv-frame"
-            hidden={showSharedCapture}
-            src={showSharedCapture ? 'about:blank' : desktopUrl(id)}
+            hidden={showSharedCapture || displaySuspended}
+            src={showSharedCapture || displaySuspended ? 'about:blank' : desktopUrl(id)}
             title={`${appLabel} · 实例桌面`}
             allow="clipboard-read; clipboard-write; microphone; camera; autoplay"
             onLoad={() => {
+              if (displaySuspended || frameRef.current?.contentDocument?.URL === 'about:blank') {
+                setFrameLoaded(false);
+                return;
+              }
               setFrameLoaded(!showSharedCapture);
               setFrameGen((g) => g + 1); // iframe 页内换文档时也要重挂监听（见 frameGen 定义处）
               if (showSharedCapture) return;
@@ -1959,7 +1978,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             }}
           />
 
-          {!showSharedCapture && !frameLoaded && !loadStuck && (
+          {!displaySuspended && !showSharedCapture && !frameLoaded && !loadStuck && (
             <div className="iv-loading">
               <div className="spinner" />
               <div className="iv-loading-text">正在连接桌面…</div>
@@ -1971,7 +1990,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             </div>
           )}
 
-          {!showSharedCapture && !frameLoaded && loadStuck && (
+          {!displaySuspended && !showSharedCapture && !frameLoaded && loadStuck && (
             <div className="iv-loading">
               <div className="iv-loading-text">桌面无响应</div>
               {/* 子用户无「重启实例」权限（按钮下方已按 isAdmin 隐藏），文案也要跟着变，
@@ -2013,7 +2032,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
             </div>
           )}
 
-          {showSharedCapture && <SharedDesktop key={id} id={id} controller={superseded.by} takeControl={takeControl} takingControl={takingControl} />}
+          {showSharedCapture && !displaySuspended && <SharedDesktop key={id} id={id} controller={superseded.by} takeControl={takeControl} takingControl={takingControl} />}
 
           {sharedVnc && readOnly && frameLoaded && (
             <div className="iv-native-spectator">
