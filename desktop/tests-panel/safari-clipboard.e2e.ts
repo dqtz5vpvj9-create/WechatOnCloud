@@ -76,6 +76,14 @@ async function clickRemote(browser: any) {
   await browser.mouse.down();
   await browser.mouse.up();
 }
+
+async function requestRemoteCopy(browser: any) {
+  // The e2e mouse fixture exposes the primary button only. A click focuses
+  // the canvas. WebKit needs an actual copy gesture to reserve a write.
+  await clickRemote(browser);
+  await browser.keyboard.press('Meta+c');
+}
+
 async function receive(browser: any, text: string) {
   await browser.evaluate((value: string) => (document.querySelector('iframe')!.contentWindow as any).remoteCopy(value), text);
 }
@@ -83,7 +91,7 @@ async function receive(browser: any, text: string) {
 for (const screen of ['wechat', 'weflow']) {
   test(`${screen}: remote Copy automatically reaches the native Safari text clipboard`, async ({ app, browser }) => {
     await prepare(app, browser, screen === 'weflow' ? '?screen=weflow' : '');
-    await clickRemote(browser);
+    await requestRemoteCopy(browser);
     await receive(browser, '微信复制：第一行\nsecond line 😀');
     await expect.poll(() => browser.evaluate(() => navigator.clipboard.readText())).toBe('微信复制：第一行\nsecond line 😀');
     expect(await browser.evaluate(() => (window as any).clipboardErrors)).toEqual([]);
@@ -93,6 +101,9 @@ for (const screen of ['wechat', 'weflow']) {
 test('ordinary clicks and typing leave the local clipboard intact', async ({ app, browser }) => {
   await prepare(app, browser);
   await clickRemote(browser);
+  await receive(browser, 'no copy requested');
+  await expect.poll(() => browser.evaluate(() => navigator.clipboard.readText())).toBe('local-before-copy');
+  await requestRemoteCopy(browser);
   await browser.keyboard.press('a'); // Cancels the pending copy; does not read the clipboard.
   await expect.poll(() => browser.evaluate(() => navigator.clipboard.readText())).toBe('local-before-copy');
   await receive(browser, 'unsolicited background update');
@@ -112,7 +123,7 @@ test('keyboard copy and repeated copies of the same text work', async ({ app, br
 
 test('IME temporary clipboard content is filtered before a genuine copy', async ({ app, browser }) => {
   await prepare(app, browser);
-  await clickRemote(browser);
+  await requestRemoteCopy(browser);
   await browser.evaluate(() => {
     const w = document.querySelector('iframe')!.contentWindow as any;
     w.document.getElementById('noVNC_keyboardinput').dispatchEvent(new w.CompositionEvent('compositionend', { bubbles: true, data: '输入的临时文字' }));
@@ -125,7 +136,7 @@ test('IME temporary clipboard content is filtered before a genuine copy', async 
 
 test('messages from another frame or another origin cannot overwrite the clipboard', async ({ app, browser }) => {
   await prepare(app, browser);
-  await clickRemote(browser);
+  await requestRemoteCopy(browser);
   await browser.evaluate(() => {
     window.postMessage({ action: 'clipboardrx', value: 'wrong source' }, location.origin);
     window.dispatchEvent(new MessageEvent('message', { source: document.querySelector('iframe')!.contentWindow,
@@ -138,7 +149,7 @@ test('messages from another frame or another origin cannot overwrite the clipboa
 
 test('iframe reload reattaches the bridge and cancels the old pending copy', async ({ app, browser }) => {
   await prepare(app, browser);
-  await clickRemote(browser);
+  await requestRemoteCopy(browser);
   const old = await browser.evaluate(() => {
     const w = document.querySelector('iframe')!.contentWindow as any;
     const generation = w.fixtureGeneration;
@@ -149,7 +160,7 @@ test('iframe reload reattaches the bridge and cancels the old pending copy', asy
     const w = document.querySelector('iframe')!.contentWindow as any;
     return w.fixtureGeneration !== generation && !!w.remoteCopy && Object.hasOwn(w.navigator.clipboard, 'write');
   }, old)).toBe(true);
-  await clickRemote(browser);
+  await requestRemoteCopy(browser);
   await receive(browser, 'copied after reconnect');
   await expect.poll(() => browser.evaluate(() => navigator.clipboard.readText())).toBe('copied after reconnect');
   expect(await browser.evaluate(() => (window as any).clipboardErrors)).toEqual([]);

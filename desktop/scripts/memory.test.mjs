@@ -84,6 +84,21 @@ test('minimize and native hide must both clear, or the user can switch off the m
   assert.equal(f.frame.src, viewer);
 });
 
+test('native timeout handles delayed WebKit timers once and ignores a restored window', () => {
+  const f = fixture();
+  f.window.__yunweiMemoryMode(true, false);
+  f.window.__yunweiSuspendNow();
+  f.window.__yunweiSuspendNow();
+  assert.equal(f.frame.src, 'about:blank');
+  assert.equal(f.timers.size, 0);
+  f.visible(true);
+  f.window.__yunweiSuspendNow();
+  assert.equal(f.frame.src, viewer);
+  f.window.__yunweiMemoryMode(false, false);
+  f.window.__yunweiSuspendNow();
+  assert.equal(f.frame.src, viewer);
+});
+
 test('older panels park only their same-origin VNC document and never restore a displaced viewer', () => {
   for (const url of ['https://example.net/desktop/demo/vnc/index.html', origin + '/login', 'about:blank']) {
     const f = fixture(url);

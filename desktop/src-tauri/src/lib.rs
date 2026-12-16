@@ -30,6 +30,8 @@ const PREVIEW_ROW_HEIGHT: f64 = 60.0;
 #[derive(Default)]
 struct TaskbarState {
     extreme_memory: AtomicBool,
+    #[cfg(target_os = "macos")]
+    display_generation: AtomicU32,
     blink_thread: Mutex<Option<thread::Thread>>,
     unread: AtomicU32,
     attention_requests: AtomicU32,
@@ -507,6 +509,8 @@ fn show_main_window(app: &AppHandle) {
 
     let _ = window.unminimize();
     let _ = window.show();
+    #[cfg(target_os = "macos")]
+    memory::track_visibility(app, true);
     let _ = window.eval(
         "window.dispatchEvent(new CustomEvent('woc-native-visibility',{detail:{visible:true}}))",
     );
@@ -522,6 +526,8 @@ fn hide_main_window(app: &AppHandle) {
         "window.dispatchEvent(new CustomEvent('woc-native-visibility',{detail:{visible:false}}))",
     );
     let _ = window.hide();
+    #[cfg(target_os = "macos")]
+    memory::track_visibility(app, false);
 }
 
 fn main_window_is_foreground(window: &WebviewWindow) -> bool {
@@ -1208,6 +1214,12 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         hide_main_window(window.app_handle());
+                    }
+                    #[cfg(target_os = "macos")]
+                    WindowEvent::Focused(focused) => {
+                        // The window can be minimised just after losing focus.
+                        // Recheck native visibility before releasing anything.
+                        memory::track_visibility(window.app_handle(), *focused);
                     }
                     _ => {}
                 }

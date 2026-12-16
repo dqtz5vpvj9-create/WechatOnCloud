@@ -45,6 +45,67 @@ pub fn sync(window: &WebviewWindow) {
         .load(Ordering::Acquire);
     let visible = window.is_visible().unwrap_or(true);
     let _ = window.eval(format!("window.__yunweiMemoryMode?.({active},{visible})"));
+    #[cfg(target_os = "macos")]
+    track_visibility(
+        window.app_handle(),
+        visible && !window.is_minimized().unwrap_or(false),
+    );
+}
+
+// App Nap can delay a WebKit timer while the window is hidden. The native
+// one-shot also releases WebKit's memory cache without clearing stored logins.
+#[cfg(target_os = "macos")]
+pub fn track_visibility(app: &AppHandle, shown: bool) {
+    use block2::RcBlock;
+    use objc2_foundation::{NSDate, NSSet};
+    use objc2_web_kit::{WKWebView, WKWebsiteDataTypeMemoryCache};
+
+    let state = app.state::<TaskbarState>();
+    let generation = state
+        .display_generation
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    if shown || !state.extreme_memory.load(Ordering::Acquire) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = ui.state::<TaskbarState>();
+            if state.display_generation.load(Ordering::Acquire) != generation
+                || !state.extreme_memory.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let Some(window) = ui.get_webview_window(MAIN_WINDOW) else {
+                return;
+            };
+            if window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false) {
+                return;
+            }
+            let _ = window.eval("window.__yunweiSuspendNow?.()");
+            let _ = window.with_webview(move |webview| {
+                // SAFETY: Tauri supplies the live WKWebView on its UI thread.
+                // Use its own data store and only Apple's in-memory cache type.
+                unsafe {
+                    let Some(view) = webview.inner().cast::<WKWebView>().as_ref() else {
+                        return;
+                    };
+                    let types = NSSet::setWithObject(WKWebsiteDataTypeMemoryCache);
+                    let done = RcBlock::new(|| {});
+                    view.configuration()
+                        .websiteDataStore()
+                        .removeDataOfTypes_modifiedSince_completionHandler(
+                            &types,
+                            &NSDate::distantPast(),
+                            &done,
+                        );
+                }
+            });
+        });
+    });
 }
 
 pub fn change(app: &AppHandle, item: &CheckMenuItem<Wry>) {

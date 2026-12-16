@@ -38,16 +38,19 @@
     frame.src = 'about:blank';
   }
 
+  window.__yunweiSuspendNow = () => {
+    if (!enabled || !hidden()) return;
+    clearTimeout(timer);
+    timer = undefined;
+    setSuspended(true);
+  };
   function sync() {
     if (!enabled || !hidden()) {
       clearTimeout(timer);
       timer = undefined;
       setSuspended(false);
     } else if (timer === undefined && !window.__yunweiDisplaySuspended) {
-      timer = setTimeout(() => {
-        timer = undefined;
-        if (enabled && hidden()) setSuspended(true);
-      }, 20_000);
+      timer = setTimeout(window.__yunweiSuspendNow, 20_000);
     }
   }
   window.__yunweiMemoryMode = (active, visible) => {
