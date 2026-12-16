@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ startsWith(github.ref_name, 'desktop/macos-extreme-memory-') && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ startsWith(github.ref_name, 'desktop/macos-extreme-memory-') && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -51,6 +51,7 @@ jobs:
       - name: Check formatting and native logic
         run: |
           node --test scripts/memory.test.mjs
+          python3 scripts/test_measure_macos_memory.py
           npm run check --prefix ../panel/web
           npm test --prefix ../panel/web
           cargo fmt --manifest-path src-tauri/Cargo.toml --check
