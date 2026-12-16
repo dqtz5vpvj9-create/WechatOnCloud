@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ startsWith(github.ref_name, 'desktop/macos-extreme-memory-') && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -26,6 +26,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '12.0'
+      MAC_TARGET: ${{ startsWith(github.ref_name, 'desktop/macos-extreme-memory-') && 'aarch64-apple-darwin' || 'universal-apple-darwin' }}
+      MAC_BUILD: ${{ startsWith(github.ref_name, 'desktop/macos-extreme-memory-') && 'arm64-memory-preview' || 'universal' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -67,7 +69,7 @@ jobs:
             desktop/.e2e/webkit-ci/
             desktop/.e2e/panel-webkit-ci/
           if-no-files-found: ignore
-      - name: Build universal macOS app and DMG
+      - name: Build macOS app and DMG
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
@@ -75,13 +77,18 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: s
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npm run build -- --ci --target universal-apple-darwin --bundles app,dmg
+        run: npm run build -- --ci --target "$MAC_TARGET" --bundles app,dmg
       - name: Verify and package artifacts
         run: |
           set -euo pipefail
-          bundle_dir=src-tauri/target/universal-apple-darwin/release/bundle
+          bundle_dir=src-tauri/target/$MAC_TARGET/release/bundle
           app_path="$bundle_dir/macos/云微.app"
-          lipo "$app_path/Contents/MacOS/yunwei" -verify_arch arm64 x86_64
+          archs=$(lipo -archs "$app_path/Contents/MacOS/yunwei")
+          if [[ "$MAC_TARGET" == aarch64-apple-darwin ]]; then
+            test "$archs" = arm64
+          else
+            lipo "$app_path/Contents/MacOS/yunwei" -verify_arch arm64 x86_64
+          fi
           codesign --verify --deep --strict "$app_path"
           "$app_path/Contents/MacOS/yunwei" > "$RUNNER_TEMP/yunwei-startup.log" 2>&1 &
           app_pid=$!
@@ -98,18 +105,19 @@ jobs:
           wait "$app_pid" || true
           trap - EXIT
           mkdir -p artifacts
-          ditto -c -k --sequesterRsrc --keepParent "$app_path" artifacts/yunwei-macos-universal.app.zip
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" "artifacts/yunwei-macos-$MAC_BUILD.app.zip"
           for dmg in "$bundle_dir"/dmg/*.dmg; do
             hdiutil verify "$dmg"
             cp "$dmg" artifacts/
           done
-          printf 'Commit: %s\nArchitectures: arm64, x86_64\nMinimum macOS: 12.0\nSigning: ad hoc, not notarized\n' "$GITHUB_SHA" > artifacts/BUILD-INFO.txt
+          printf 'Commit: %s\nArchitectures: %s\nMinimum macOS: 12.0\nSigning: ad hoc, not notarized\n' "$GITHUB_SHA" "$archs" > artifacts/BUILD-INFO.txt
+          du -sk "$app_path" >> artifacts/BUILD-INFO.txt
           cd artifacts
           shasum -a 256 ./*.dmg ./*.zip > SHA256SUMS.txt
       - name: Upload macOS installer
         uses: actions/upload-artifact@v4
         with:
-          name: yunwei-macos-universal
+          name: yunwei-macos-${{ env.MAC_BUILD }}
           path: desktop/artifacts/
           if-no-files-found: error
           retention-days: 30
