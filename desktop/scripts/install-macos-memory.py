@@ -142,6 +142,9 @@ def main():
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('Build this preview on the target Apple Silicon Mac.')
+    # Tauri uses Apple's recursive xattr during signing. A Python package of the
+    # same name can precede it in the login PATH and lacks the recursive flag.
+    os.environ['PATH'] = '/usr/bin:/bin:' + os.environ['PATH']
     os.environ.update(LC_ALL='en_US.UTF-8', MACOSX_DEPLOYMENT_TARGET='12.0',
                       CARGO_PROFILE_RELEASE_LTO='thin', CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1',
                       CARGO_PROFILE_RELEASE_OPT_LEVEL='s', CARGO_PROFILE_RELEASE_STRIP='symbols')
