@@ -1076,6 +1076,7 @@ pub fn run() {
                 ));
             let main = if cfg!(target_os = "macos") {
                 main.initialization_script(include_str!("memory.js"))
+                    .initialization_script(include_str!("connection.js"))
                     .on_page_load(|window, page| {
                         if page.event() == tauri::webview::PageLoadEvent::Finished {
                             memory::sync(&window);

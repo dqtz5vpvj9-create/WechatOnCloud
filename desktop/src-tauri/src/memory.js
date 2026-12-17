@@ -62,6 +62,14 @@
     nativeHidden = event.detail?.visible === false;
     sync();
   });
-  document.addEventListener('visibilitychange', sync);
-  window.addEventListener('pageshow', sync);
+  // macOS may restore the window through the Dock without the tray's show
+  // callback. A trusted foreground focus is also evidence that hiding ended.
+  function resume(event) {
+    if (nativeHidden && event.isTrusted && !document.hidden && document.hasFocus()) {
+      window.dispatchEvent(new CustomEvent('woc-native-visibility', { detail: { visible: true } }));
+    } else sync();
+  }
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('focus', resume);
+  window.addEventListener('pageshow', resume);
 })();

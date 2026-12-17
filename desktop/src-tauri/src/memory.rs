@@ -126,12 +126,13 @@ pub fn check_window(app: AppHandle) {
             let _ = window.eval_with_callback(
                 r#"[typeof window.__yunweiMemoryMode === 'function', !!document.hidden,
                     !!window.__yunweiDisplaySuspended, !!window.__WOC_LIVE_NOTIFICATIONS_READY__,
-                    !!document.querySelector('iframe.iv-frame:not([src="about:blank"])')]"#,
+                    !!document.querySelector('iframe.iv-frame:not([src="about:blank"])'),
+                    !!document.querySelector('iframe.iv-frame')?.contentDocument?.documentElement.classList.contains('noVNC_connected')]"#,
                 move |value| {
-                    if let Ok([loaded, hidden, suspended, stream_opened, viewer]) =
-                        serde_json::from_str::<[bool; 5]>(&value)
+                    if let Ok([loaded, hidden, suspended, stream_opened, viewer, connected]) =
+                        serde_json::from_str::<[bool; 6]>(&value)
                     {
-                        println!("memory-check seconds={seconds} enabled={enabled} loaded={loaded} hidden={hidden} suspended={suspended} stream_opened={stream_opened} viewer={viewer}");
+                        println!("memory-check seconds={seconds} enabled={enabled} loaded={loaded} hidden={hidden} suspended={suspended} stream_opened={stream_opened} viewer={viewer} connected={connected}");
                     }
                 },
             );
