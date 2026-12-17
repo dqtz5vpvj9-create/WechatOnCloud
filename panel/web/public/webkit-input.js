@@ -11,6 +11,53 @@
   if (!route || window.__wocWebkitInputInstalled) return;
   window.__wocWebkitInputInstalled = true;
 
+  // Direct CJK keydowns can reuse one physical code before its keyup.
+  // Commit text to the panel's existing IME queue before Kasm tracks that code.
+  let composing = false;
+  let pending = '';
+  let timer;
+  let target;
+  const flush = () => {
+    if (!pending) return;
+    window.clearTimeout(timer);
+    const data = pending;
+    pending = '';
+    const input = target;
+    target = undefined;
+    input.dispatchEvent(new window.InputEvent('beforeinput', {
+      data, inputType: 'insertText', bubbles: true, cancelable: true,
+    }));
+  };
+  document.addEventListener('compositionstart', () => { flush(); composing = true; }, true);
+  document.addEventListener('compositionend', () => { composing = false; }, true);
+  // Flush before the panel's document listener, including digits and dictation.
+  window.addEventListener('beforeinput', flush, true);
+  window.addEventListener('blur', flush);
+  window.addEventListener('pagehide', flush);
+  window.addEventListener('keydown', event => {
+    if (composing || event.isComposing || event.keyCode === 229 || !event.cancelable ||
+        event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
+        !/^[\p{Script=Han}\u3000-\u303f\uff01-\uff60]$/u.test(event.key)) {
+      flush();
+      return;
+    }
+    const input = document.getElementById('noVNC_keyboardinput');
+    if (!input || (event.target !== input && !remoteCanvas(event.target)) ||
+        window.localStorage.getItem('woc_input_mode') !== 'seamless') {
+      flush();
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    // One deadline per burst, never split a supplementary character across requests.
+    if (input !== target || pending.length + event.key.length > 500) flush();
+    if (!pending) {
+      target = input;
+      timer = window.setTimeout(flush, 12);
+    }
+    pending += event.key;
+  }, true);
+
   const pressed = new Map();
   const earlyReleases = new Map();
   let replaying = false;
