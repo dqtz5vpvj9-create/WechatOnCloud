@@ -73,7 +73,7 @@ def stop_installed():
         time.sleep(0.2)
 
 
-def install(revision, check_memory=False):
+def install(revision, check_memory=False, check_tray=False):
     if not TARGET.exists():
         raise RuntimeError('This updater requires an existing 云微.app.')
     validate(TARGET)
@@ -108,13 +108,16 @@ def install(revision, check_memory=False):
         remove_stage = False
         try:
             validate(TARGET, revision)
-            if check_memory:
+            if check_memory or check_tray:
                 log_dir = Path.home() / 'Library/Logs' / IDENTIFIER
                 log_dir.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(prefix='window-', suffix='.log', dir=log_dir,
                                                  delete=False) as report:
                     print(f'Window state log: {report.name}', flush=True)
-                run('/usr/bin/open', '-g', '--stdout', report.name, TARGET, '--args', '--memory-check')
+                flags = ['--memory-check'] if check_memory else []
+                if check_tray:
+                    flags.append('--check-tray')
+                run('/usr/bin/open', '-g' if check_memory else '-gj', '--stdout', report.name, TARGET, '--args', *flags)
             else:
                 run('/usr/bin/open', '-gj', TARGET)
             deadline = time.monotonic() + 12
@@ -124,6 +127,10 @@ def install(revision, check_memory=False):
             if not started:
                 raise RuntimeError('The updated app did not start.')
             time.sleep(8)
+            if check_tray:
+                if 'tray-check removed=true restored=true' not in Path(report.name).read_text():
+                    raise RuntimeError('Menu bar recovery test failed.')
+                print('Verified macOS menu bar item recovery.')
             if not started.intersection(installed_pids()):
                 raise RuntimeError('The updated app exited at startup.')
         except BaseException:
@@ -148,8 +155,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install', action='store_true')
     parser.add_argument('--check-memory', action='store_true',
-                        help='After installation, record four window state samples over 115 seconds.')
+                        help='After installation, record six window state samples over 115 seconds.')
+    parser.add_argument('--check-tray', action='store_true',
+                        help='Test native menu bar item removal and recovery once during startup.')
     args = parser.parse_args()
+    if args.check_tray and not args.install:
+        parser.error('--check-tray requires --install')
     if args.check_memory and not args.install:
         parser.error('--check-memory requires --install')
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
@@ -179,7 +190,7 @@ def main():
     run('/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', SOURCE)
     validate(SOURCE, revision)
     if args.install:
-        install(revision, args.check_memory)
+        install(revision, args.check_memory, args.check_tray)
 
 
 if __name__ == '__main__':

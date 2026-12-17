@@ -169,6 +169,8 @@ fn unread_overlay(count: u32) -> Image<'static> {
 }
 
 fn update_tray_tooltip(app: &AppHandle, count: u32) {
+    #[cfg(target_os = "macos")]
+    restore_mac_tray(app);
     let state = app.state::<TaskbarState>();
     if let Ok(worker) = state.blink_thread.lock() {
         if let Some(worker) = worker.as_ref() {
@@ -519,6 +521,8 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn hide_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    restore_mac_tray(app);
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
@@ -925,6 +929,97 @@ fn open_tray_message(
     Ok(())
 }
 
+fn build_tray(
+    app: &AppHandle,
+    menu: &Menu<tauri::Wry>,
+    tray_icon: Image<'static>,
+) -> tauri::Result<tauri::tray::TrayIcon> {
+    let tray = TrayIconBuilder::with_id("yunwei")
+        .icon(tray_icon)
+        .tooltip("云微")
+        .menu(menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(preview) = tray.app_handle().get_webview_window(TRAY_PREVIEW_WINDOW) {
+                    hide_preview(&preview);
+                }
+                open_default_app(tray.app_handle());
+            }
+            TrayIconEvent::Enter { rect, .. } => {
+                tray.app_handle()
+                    .state::<TaskbarState>()
+                    .tray_preview_hovered
+                    .store(true, Ordering::Relaxed);
+                show_tray_preview(tray.app_handle(), rect);
+            }
+            TrayIconEvent::Leave { .. } => {
+                tray.app_handle()
+                    .state::<TaskbarState>()
+                    .tray_preview_hovered
+                    .store(false, Ordering::Relaxed);
+                hide_tray_preview_later(tray.app_handle().clone(), 450);
+            }
+            _ => {}
+        })
+        .build(app)?;
+    Ok(tray)
+}
+
+#[cfg(target_os = "macos")]
+struct MacTrayMenu(Menu<tauri::Wry>);
+
+// Stay event driven. A macOS status item can disappear independently of the
+// webview and the process. Reuse the menu and the single application handler.
+#[cfg(target_os = "macos")]
+fn ensure_mac_tray(app: &AppHandle) -> tauri::Result<()> {
+    let Some(menu) = app.try_state::<MacTrayMenu>() else {
+        return Ok(());
+    };
+    if let Some(tray) = app.tray_by_id("yunwei") {
+        let restored = tray.with_inner_tray_icon(|inner| {
+            if let Some(item) = inner.ns_status_item() {
+                if item.isVisible() && inner.rect().is_some() {
+                    return true;
+                }
+                // set_visible(true) alone is a no-op for a detached handle.
+                if inner.set_visible(false).is_err() {
+                    return false;
+                }
+            }
+            inner.set_visible(true).is_ok()
+        })?;
+        if !restored {
+            eprintln!("AppKit could not recreate the menu bar item");
+        }
+    } else if let Some(icon) = app.default_window_icon() {
+        build_tray(
+            app,
+            &menu.0,
+            Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restore_mac_tray(app: &AppHandle) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(error) = ensure_mac_tray(&ui) {
+            eprintln!("Failed to restore menu bar icon: {error}");
+        }
+    });
+}
+
 fn start_tray_blinker(app: AppHandle, icon: Image<'static>) {
     thread::spawn(move || {
         *app.state::<TaskbarState>().blink_thread.lock().unwrap() = Some(thread::current());
@@ -1132,67 +1227,44 @@ pub fn run() {
                 configured_icon.width(),
                 configured_icon.height(),
             );
-            TrayIconBuilder::with_id("yunwei")
-                .icon(tray_icon.clone())
-                .tooltip("云微")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "memory" => {
-                        if let Some(item) = &memory_item {
-                            memory::change(app, item);
-                        }
+            app.on_menu_event(move |app, event| match event.id.as_ref() {
+                "memory" => {
+                    if let Some(item) = &memory_item {
+                        memory::change(app, item);
                     }
-                    "open" => open_default_app(app),
-                    "updates" => {
-                        show_main_window(app);
-                        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                            let _ = window
-                                .eval("window.dispatchEvent(new Event('yunwei-check-updates'))");
-                        }
+                }
+                "open" => open_default_app(app),
+                "updates" => {
+                    show_main_window(app);
+                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                        let _ =
+                            window.eval("window.dispatchEvent(new Event('yunwei-check-updates'))");
                     }
-                    "dismiss" => {
-                        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                            dismiss_all_tray_messages(window, app.state::<TaskbarState>());
-                        }
+                }
+                "dismiss" => {
+                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                        dismiss_all_tray_messages(window, app.state::<TaskbarState>());
                     }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                    | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        if let Some(preview) =
-                            tray.app_handle().get_webview_window(TRAY_PREVIEW_WINDOW)
-                        {
-                            hide_preview(&preview);
-                        }
-                        open_default_app(tray.app_handle());
-                    }
-                    TrayIconEvent::Enter { rect, .. } => {
-                        tray.app_handle()
-                            .state::<TaskbarState>()
-                            .tray_preview_hovered
-                            .store(true, Ordering::Relaxed);
-                        show_tray_preview(tray.app_handle(), rect);
-                    }
-                    TrayIconEvent::Leave { .. } => {
-                        tray.app_handle()
-                            .state::<TaskbarState>()
-                            .tray_preview_hovered
-                            .store(false, Ordering::Relaxed);
-                        hide_tray_preview_later(tray.app_handle().clone(), 450);
-                    }
-                    _ => {}
-                })
-                .build(app)?;
+                }
+                "quit" => app.exit(0),
+                _ => {}
+            });
+            let _tray = build_tray(app.handle(), &menu, tray_icon.clone())?;
+            #[cfg(target_os = "macos")]
+            {
+                app.manage(MacTrayMenu(menu));
+                if std::env::args_os().any(|flag| flag == "--check-tray") {
+                    _tray.set_visible(false)?;
+                    let removed =
+                        _tray.with_inner_tray_icon(|icon| icon.ns_status_item().is_none())?;
+                    ensure_mac_tray(app.handle())?;
+                    let restored = _tray.with_inner_tray_icon(|icon| {
+                        icon.ns_status_item().is_some_and(|item| item.isVisible())
+                            && icon.rect().is_some()
+                    })?;
+                    println!("tray-check removed={removed} restored={restored}");
+                }
+            }
 
             let notification_app = app.handle().clone();
             app.notification().on_action(move |action| {
@@ -1229,6 +1301,7 @@ pub fn run() {
                         // Recheck native visibility before releasing anything.
                         memory::track_visibility(window.app_handle(), *focused);
                         if *focused {
+                            restore_mac_tray(window.app_handle());
                             // Dock restore and Cmd-Tab may bypass show_main_window.
                             if let Some(main) = window.app_handle().get_webview_window(MAIN_WINDOW)
                             {
@@ -1250,7 +1323,10 @@ pub fn run() {
             }
         }
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => show_main_window(_app),
+        RunEvent::Reopen { .. } => {
+            restore_mac_tray(_app);
+            show_main_window(_app);
+        }
         _ => {}
     });
 }
