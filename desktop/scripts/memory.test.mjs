@@ -19,7 +19,7 @@ function fixture(url = viewer) {
   let next = 0;
   vm.runInNewContext(source, {
     window, document, location: new URL(origin), CustomEvent, URL,
-    setTimeout(fn, ms) { assert.equal(ms, 20_000); timers.set(++next, fn); return next; },
+    setTimeout(fn, ms) { timers.set(++next, { fn, ms }); return next; },
     clearTimeout(id) { timers.delete(id); },
   });
   return {
@@ -27,9 +27,10 @@ function fixture(url = viewer) {
     visible(visible) {
       window.dispatchEvent(new CustomEvent('woc-native-visibility', { detail: { visible } }));
     },
-    tick() {
+    tick(delay = 20_000) {
       assert.equal(timers.size, 1);
-      const [id, fn] = timers.entries().next().value;
+      const [id, { fn, ms }] = timers.entries().next().value;
+      assert.equal(ms, delay);
       timers.delete(id);
       fn();
     },
@@ -69,7 +70,7 @@ test('a current panel handles display pause and resume once, with no fallback na
   assert.deepEqual(events, [true, false]);
 });
 
-test('minimize and native hide must both clear, or the user can switch off the mode', () => {
+test('WebKit visibility can resume a missed native show, and disabling always wakes', () => {
   const f = fixture();
   f.window.__yunweiMemoryMode(true, true);
   f.document.hidden = true;
@@ -79,6 +80,9 @@ test('minimize and native hide must both clear, or the user can switch off the m
   f.visible(false);
   f.document.hidden = false;
   f.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.frame.src, viewer);
+  f.visible(false);
+  f.window.__yunweiSuspendNow();
   assert.equal(f.frame.src, 'about:blank');
   f.window.__yunweiMemoryMode(false, false);
   assert.equal(f.frame.src, viewer);
@@ -117,153 +121,52 @@ test('older panels park only their same-origin VNC document and never restore a 
   }
 });
 
-test('a foreground focus restores the frame after a missed native show event', () => {
-  let focus;
-  const window = new EventTarget();
-  window.top = window;
-  const add = window.addEventListener.bind(window);
-  window.addEventListener = (type, listener) => {
-    if (type === 'focus') focus = listener;
-    else add(type, listener);
-  };
-  const frame = { src: viewer, isConnected: true, hidden: false };
-  const document = Object.assign(new EventTarget(), {
-    querySelector: () => frame, hidden: false, hasFocus: () => true,
-  });
-  vm.runInNewContext(source, { window, document, location: new URL(origin), CustomEvent, URL, setTimeout, clearTimeout });
-  window.__yunweiMemoryMode(true, false);
-  window.__yunweiSuspendNow();
-  focus({ isTrusted: false });
-  assert.equal(frame.src, 'about:blank');
-  focus({ isTrusted: true });
-  assert.equal(frame.src, viewer);
-  assert.equal(window.__yunweiDisplaySuspended, false);
-});
-
-const recovery = readFileSync(new URL('../src-tauri/src/connection.js', import.meta.url), 'utf8');
-
-function desktop() {
-  const events = new Map();
-  const observers = new Map();
-  const timers = new Map();
-  const stack = {};
-  let serial = 0, navigations = 0, now = 0, banner;
-  function fire(name, event = {}) { events.get(name)?.(event); }
-  function addEventListener(name, callback) { events.set(name, callback); }
-  function page(url, connected) {
-    const classes = new Set(connected ? ['noVNC_connected'] : []);
-    classes.contains = name => classes.has(name);
-    return { URL: url, documentElement: { classList: classes } };
-  }
-  const frame = {
-    parentElement: { append(el) { banner = el; } },
-    contentDocument: page(viewer, false),
-    get src() { return viewer; },
-    set src(url) { assert.equal(url, viewer); navigations++; },
-    matches: selector => selector === 'iframe.iv-frame',
-  };
-  const window = { addEventListener };
-  window.top = window;
-  const document = {
-    addEventListener, hidden: false,
-    querySelector: selector => selector === 'iframe.iv-frame' ? frame : stack,
-    createElement() {
-      return { style: {}, setAttribute() {}, remove() { banner = undefined; },
-        append(label, button) { this.firstChild = label; this.button = button; } };
-    },
-  };
-  class MutationObserver {
-    constructor(fn) { this.fn = fn; }
-    observe(el) { this.el = el; observers.set(el, this.fn); }
-    disconnect() { observers.delete(this.el); }
-  }
-  vm.runInNewContext(recovery, {
-    document, window, location: new URL(origin), navigator: { onLine: true }, URL,
-    MutationObserver, performance: { now: () => now },
-    setTimeout(fn, ms) { timers.set(++serial, { fn, ms }); return serial; },
-    clearTimeout(id) { timers.delete(id); },
-  });
-  function load(connected, url = viewer) { frame.contentDocument = page(url, connected); fire('load', { target: frame }); }
-  return { frame, document, fire, load, timers, get banner() { return banner; },
-    get navigations() { return navigations; },
-    click() {
-      let blocked = false;
-      fire('click', { target: { closest: () => true }, preventDefault() { blocked = true; }, stopImmediatePropagation() {} });
-      return blocked;
-    },
-    connect() {
-      const root = frame.contentDocument.documentElement;
-      root.classList.add('noVNC_connected');
-      observers.get(root)();
-    },
-    reject(text) {
-      const node = { matches: () => true, textContent: text };
-      observers.get(stack)([{ addedNodes: [node] }]);
-      return node.hidden;
-    },
-    tick(ms) {
-      assert.equal(timers.size, 1);
-      const [id, timer] = timers.entries().next().value;
-      assert.equal(timer.ms, ms);
-      timers.delete(id);
-      now += ms;
-      timer.fn();
-    },
-  };
-}
-
-test('the loaded frame accepts clicks only after Kasm is connected', () => {
-  const f = desktop();
-  f.load(false);
-  for (let i = 0; i < 5; i++) assert.equal(f.click(), true);
-  assert.equal(f.timers.size, 1);
-  f.connect();
-  assert.equal(f.timers.size, 0);
-  assert.equal(f.banner, undefined);
-  assert.equal(f.click(), false);
-  assert.equal(f.navigations, 0);
-});
-
-test('a viewer lost on the server gets one reconnect, not five stacked errors', () => {
-  const f = desktop();
-  f.load(true);
-  assert.equal(f.reject('无权访问该实例'), undefined);
-  assert.equal(f.timers.size, 0);
-  for (let i = 0; i < 5; i++) assert.equal(f.reject('桌面还在连接，请稍后再试'), true);
-  assert.equal(f.click(), true);
-  f.tick(1500);
-  assert.equal(f.navigations, 1);
-  f.load(true);
-  assert.equal(f.click(), false);
+test('Dock focus immediately restores the same viewer before visibilitychange and cancels stale suspension', () => {
+  const f = fixture();
+  const writes = [];
+  let src = viewer;
+  Object.defineProperty(f.frame, 'src', { get: () => src, set: v => { writes.push(v); src = v; } });
+  f.document.hidden = true;
+  f.window.__yunweiMemoryMode(true, false);
+  f.tick();
+  f.window.__yunweiWakeDisplay();
+  assert.equal(src, viewer);
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.visible(true);
+  f.window.__yunweiSuspendNow();
+  f.frame.contentDocument = { URL: viewer, documentElement: { classList: { contains: n => n === 'noVNC_connected' } } };
+  f.tick(2500);
+  assert.deepEqual(writes, ['about:blank', viewer]);
   assert.equal(f.timers.size, 0);
 });
 
-test('a stalled connection retries once then exposes a manual button and can recover', () => {
-  const f = desktop();
-  f.load(false);
-  f.tick(12000);
-  f.load(false);
-  f.tick(15000);
-  assert.equal(f.navigations, 1);
+test('a missed iframe navigation retries with bounded backoff and never touches input', () => {
+  const f = fixture();
+  f.window.__yunweiMemoryMode(true, false);
+  f.tick();
+  f.frame.contentDocument = { URL: 'about:blank' };
+  let writes = 0;
+  Object.defineProperty(f.frame, 'src', { get: () => writes ? viewer : 'about:blank', set: v => {
+    assert.equal(v, viewer);
+    writes++;
+  } });
+  f.visible(true);
+  for (const delay of [2500, 8000, 16000]) f.tick(delay);
+  assert.equal(writes, 4);
   assert.equal(f.timers.size, 0);
-  assert.equal(f.banner.button.hidden, false);
-  f.banner.button.onclick();
-  assert.equal(f.navigations, 2);
-  f.load(true);
-  assert.equal(f.banner, undefined);
+  assert.equal(f.window.dispatchEvent(new Event('click', { cancelable: true })), true);
 });
 
-test('sleep, superseded frames and login redirects never open another socket', () => {
-  const f = desktop();
-  f.load(false, origin + '/desktop/demo/vnc/disconnected.html?timeout');
-  f.fire('woc-native-visibility', { detail: { visible: false } });
+test('slow assets get a grace period and a viewer change cancels the retry', () => {
+  const f = fixture();
+  f.window.__yunweiMemoryMode(true, false);
+  f.tick();
+  f.visible(true);
+  f.frame.contentDocument = { URL: viewer, documentElement: { classList: { contains: n => n === 'noVNC_loading' } } };
+  f.tick(2500);
+  f.frame.src = origin + '/login';
+  f.tick(8000);
+  assert.equal(f.frame.src, origin + '/login');
   assert.equal(f.timers.size, 0);
-  f.frame.hidden = true;
-  f.fire('woc-native-visibility', { detail: { visible: true } });
-  assert.equal(f.timers.size, 0);
-  f.frame.hidden = false;
-  f.load(false, origin + '/login');
-  assert.equal(f.timers.size, 0);
-  assert.equal(f.banner, undefined);
-  assert.equal(f.navigations, 0);
 });

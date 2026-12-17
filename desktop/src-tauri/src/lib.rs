@@ -1076,7 +1076,6 @@ pub fn run() {
                 ));
             let main = if cfg!(target_os = "macos") {
                 main.initialization_script(include_str!("memory.js"))
-                    .initialization_script(include_str!("connection.js"))
                     .on_page_load(|window, page| {
                         if page.event() == tauri::webview::PageLoadEvent::Finished {
                             memory::sync(&window);
@@ -1229,6 +1228,13 @@ pub fn run() {
                         // The window can be minimised just after losing focus.
                         // Recheck native visibility before releasing anything.
                         memory::track_visibility(window.app_handle(), *focused);
+                        if *focused {
+                            // Dock restore and Cmd-Tab may bypass show_main_window.
+                            if let Some(main) = window.app_handle().get_webview_window(MAIN_WINDOW)
+                            {
+                                let _ = main.eval("window.__yunweiWakeDisplay?.()");
+                            }
+                        }
                     }
                     _ => {}
                 }

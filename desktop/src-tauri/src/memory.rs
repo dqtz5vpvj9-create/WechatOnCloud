@@ -31,7 +31,7 @@ pub fn menu_item(app: &AppHandle) -> tauri::Result<CheckMenuItem<Wry>> {
     CheckMenuItem::with_id(
         app,
         "memory",
-        "极致省内存（隐藏 20 秒后暂停画面）",
+        "极致省内存（隐藏 20 秒后释放画面，返回即重连）",
         true,
         active,
         None::<&str>,
@@ -108,13 +108,13 @@ pub fn track_visibility(app: &AppHandle, shown: bool) {
     });
 }
 
-/// A bounded opt-in check for the installed Mac app. Only record fixed flags,
+/// A bounded opt-in check for the installed Mac app. Only record flags and timing,
 /// never an account, location, title, notification payload or arbitrary JS result.
 #[cfg(target_os = "macos")]
 pub fn check_window(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let start = tokio::time::Instant::now();
-        for seconds in [10, 45, 75, 115] {
+        for seconds in [10, 45, 55, 75, 105, 115] {
             tokio::time::sleep_until(start + std::time::Duration::from_secs(seconds)).await;
             let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
                 break;
@@ -124,18 +124,25 @@ pub fn check_window(app: AppHandle) {
                 .extreme_memory
                 .load(Ordering::Acquire);
             let _ = window.eval_with_callback(
-                r#"[typeof window.__yunweiMemoryMode === 'function', !!document.hidden,
+                r#"(() => {
+                    window.__yunweiMeasureResume = true;
+                    return [typeof window.__yunweiMemoryMode === 'function', !!document.hidden,
                     !!window.__yunweiDisplaySuspended, !!window.__WOC_LIVE_NOTIFICATIONS_READY__,
                     !!document.querySelector('iframe.iv-frame:not([src="about:blank"])'),
-                    !!document.querySelector('iframe.iv-frame')?.contentDocument?.documentElement.classList.contains('noVNC_connected')]"#,
+                    !!document.querySelector('iframe.iv-frame')?.contentDocument?.documentElement?.classList.contains('noVNC_connected'),
+                    window.__yunweiResumeMs || 0];
+                })()"#,
                 move |value| {
-                    if let Ok([loaded, hidden, suspended, stream_opened, viewer, connected]) =
-                        serde_json::from_str::<[bool; 6]>(&value)
+                    if let Ok((loaded, hidden, suspended, stream_opened, viewer, connected, resume_ms)) =
+                        serde_json::from_str::<(bool, bool, bool, bool, bool, bool, u32)>(&value)
                     {
-                        println!("memory-check seconds={seconds} enabled={enabled} loaded={loaded} hidden={hidden} suspended={suspended} stream_opened={stream_opened} viewer={viewer} connected={connected}");
+                        println!("memory-check seconds={seconds} enabled={enabled} loaded={loaded} hidden={hidden} suspended={suspended} stream_opened={stream_opened} viewer={viewer} connected={connected} resume_ms={resume_ms}");
                     }
                 },
             );
+            if seconds == 115 {
+                let _ = window.eval("window.__yunweiMeasureResume = false");
+            }
         }
     });
 }
