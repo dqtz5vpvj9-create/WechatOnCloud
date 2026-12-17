@@ -38,55 +38,86 @@
     }, [2500, 8000, 16000][attempt]);
   }
 
-  // Opt-in diagnostics: measure the real Kasm document, never page content.
-  // The installed app enables this bounded probe via --memory-check.
-  let probe;
-  function measureResume() {
+  // The hosted panel polls control on focus. A free desktop automatically
+  // grants the first socket ownership, but polling before that registration
+  // causes a spurious takeover and 409. Sequence only this viewer's control
+  // requests behind its real Kasm connection, never behind a fixed sleep.
+  let cancelResume;
+  function beginResume(frame, url) {
+    if (!frame || !url || !window.fetch) return;
+    cancelResume?.();
     const start = performance.now();
-    window.__yunweiResumeMs = 0;
-    clearInterval(probe);
-    probe = setInterval(() => {
-      const elapsed = performance.now() - start;
-      const frame = document.querySelector('iframe.iv-frame');
-      if (elapsed > 30000 || window.__yunweiDisplaySuspended) clearInterval(probe);
-      else if (entry(frame) && frame.contentDocument?.documentElement?.classList.contains('noVNC_connected')) {
-        window.__yunweiResumeMs = Math.round(elapsed);
-        clearInterval(probe);
-      }
-    }, 50);
+    const control = '/api/instances/' + new URL(url).pathname.split('/')[2] + '/control';
+    const original = window.fetch;
+    const current = () => frame.isConnected && !frame.hidden && frame.src === url &&
+      frame === document.querySelector('iframe.iv-frame');
+    let resolve;
+    const ready = new Promise(done => { resolve = done; });
+    function duringResume(input, init) {
+      const path = typeof input === 'string' ? input.split('?')[0] : '';
+      if (path !== control && path !== control + '/take') return original.call(window, input, init);
+      return ready.then(() => {
+        if (!current()) throw new DOMException('Desktop changed', 'AbortError');
+        return original.call(window, input, init);
+      });
+    }
+    function finish() {
+      clearTimeout(deadline);
+      observer.disconnect();
+      frame.removeEventListener('load', observe);
+      if (window.fetch === duringResume) window.fetch = original;
+      cancelResume = undefined;
+      resolve();
+    }
+    function check() {
+      if (!current()) return finish();
+      if (!frame.contentDocument?.documentElement?.classList.contains('noVNC_connected')) return;
+      if (window.__yunweiMeasureResume) window.__yunweiResumeMs = Math.round(performance.now() - start);
+      finish();
+    }
+    function observe() {
+      observer.disconnect();
+      const root = frame.contentDocument?.documentElement;
+      if (root) observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+      check();
+    }
+    const observer = new MutationObserver(check);
+    const deadline = setTimeout(finish, 12_000);
+    if (window.__yunweiMeasureResume) window.__yunweiResumeMs = 0;
+    cancelResume = finish;
+    frame.addEventListener('load', observe);
+    window.fetch = duringResume;
   }
 
   function setSuspended(value) {
     if (value === !!window.__yunweiDisplaySuspended) return;
     window.__yunweiDisplaySuspended = value;
-    if (!value && window.__yunweiMeasureResume) measureResume();
+    if (value) {
+      cancelResume?.();
+      const frame = document.querySelector('iframe.iv-frame');
+      const url = entry(frame);
+      parked = url ? { frame, url } : undefined;
+    }
+    const frame = parked?.frame;
+    const restore = !value && frame?.isConnected && frame === document.querySelector('iframe.iv-frame') &&
+      frame.src === 'about:blank' && (!frame.hidden || parked.managed);
+    if (restore) beginResume(frame, parked.url);
     // Current panels own their VNC, read-only capture and audio lifecycle.
     const unhandled = window.dispatchEvent(new CustomEvent('woc-display-suspended', {
       cancelable: true, detail: { suspended: value },
     }));
-    if (!value) {
-      const previous = parked;
-      parked = undefined;
-      if (!previous) {
-        if (!unhandled) setTimeout(checkCurrent, 0);
-        return;
-      }
-      const { frame, url } = previous;
-      // Never reopen a stale route, a superseded viewer or an unrelated frame.
-      if (frame.isConnected && !frame.hidden && frame.src === 'about:blank') {
-        frame.src = url;
-        watchResume(frame, url);
-      }
+    if (value) {
+      if (parked) parked.managed = !unhandled;
+      if (unhandled && parked) frame.src = 'about:blank';
       return;
     }
-    if (!unhandled) return;
-    // Older deployed panels lack this event. Use the same navigation they use
-    // on viewer handoff. Remounting the iframe risks overlapping VNC sockets.
-    const frame = document.querySelector('iframe.iv-frame');
-    const url = entry(frame);
-    if (!url) return;
-    parked = { frame, url };
-    frame.src = 'about:blank';
+    const previous = parked;
+    parked = undefined;
+    if (!restore) return;
+    // Older panels rely on the native shell for navigation. Reuse the
+    // existing iframe and viewer key without duplicating sockets.
+    if (unhandled && !frame.hidden) frame.src = previous.url;
+    watchResume(frame, previous.url);
   }
 
   window.__yunweiSuspendNow = () => {

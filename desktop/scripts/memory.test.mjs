@@ -18,7 +18,12 @@ function fixture(url = viewer) {
   const timers = new Map();
   let next = 0;
   vm.runInNewContext(source, {
-    window, document, location: new URL(origin), CustomEvent, URL,
+    window, document, location: new URL(origin), CustomEvent, URL, DOMException, performance,
+    MutationObserver: class {
+      constructor(fn) { this.fn = fn; }
+      observe(root) { root.changed = this.fn; }
+      disconnect() {}
+    },
     setTimeout(fn, ms) { timers.set(++next, { fn, ms }); return next; },
     clearTimeout(id) { timers.delete(id); },
   });
@@ -169,4 +174,35 @@ test('slow assets get a grace period and a viewer change cancels the retry', () 
   f.tick(8000);
   assert.equal(f.frame.src, origin + '/login');
   assert.equal(f.timers.size, 0);
+});
+
+test('resume waits for the live Kasm viewer before automatic control and preserves other requests', async () => {
+  const f = fixture();
+  const sent = [];
+  const original = f.window.fetch = async path => { sent.push(path); return path; };
+  const events = new EventTarget();
+  f.frame.addEventListener = events.addEventListener.bind(events);
+  f.frame.removeEventListener = events.removeEventListener.bind(events);
+  f.window.__yunweiMemoryMode(true, false);
+  f.tick();
+  f.visible(true);
+  const control = '/api/instances/demo/control';
+  const poll = f.window.fetch(control);
+  const claim = f.window.fetch(control + '/take', { method: 'POST' });
+  await f.window.fetch('/api/instances/other/control');
+  await f.window.fetch('/api/instances/demo/control/events');
+  assert.deepEqual(sent, ['/api/instances/other/control', '/api/instances/demo/control/events']);
+  let connected = false;
+  const root = { classList: { contains: name => connected && name === 'noVNC_connected' } };
+  f.frame.contentDocument = { URL: viewer, documentElement: root };
+  events.dispatchEvent(new Event('load'));
+  await Promise.resolve();
+  assert.equal(sent.length, 2);
+  connected = true;
+  root.changed();
+  assert.equal(await poll, control);
+  assert.equal(await claim, control + '/take');
+  assert.deepEqual(sent.slice(2), [control, control + '/take']);
+  assert.equal(f.window.fetch, original);
+  f.tick(2500);
 });
